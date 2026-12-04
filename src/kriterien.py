@@ -13,6 +13,7 @@ from dataclasses import dataclass, field, fields
 from typing import List, Optional, Tuple
 
 from src.config import AppConfig
+from src.database import normalisiere_firma
 from src.kompetenzen import kommt_vor
 
 DATEI = "kriterien.json"
@@ -98,7 +99,13 @@ class Kriterien:
     suchbegriffe: List[str] = field(default_factory=lambda: list(SUCHBEGRIFFE))
     titel_nicht: List[str] = field(default_factory=lambda: list(TITEL_NICHT))
     firmen_nicht: List[str] = field(default_factory=list)
+    # Wörter im Anzeigentext, die du nicht willst (z.B. „Schichtdienst“) –
+    # zählen wie eine Hürde: Punktabzug und ⚠️ auf der Karte
+    meiden: List[str] = field(default_factory=list)
     min_punkte: int = 40
+    # Initiativbewerbungen: wofür du dich bewirbst, wie viele Firmen je Durchgang
+    initiativ_position: str = "IT-Support / Systemadministration"
+    initiativ_anzahl: int = 5
     max_vorschlaege: int = 10
 
     @classmethod
@@ -117,9 +124,19 @@ class Kriterien:
         t = titel.lower()
         return next((w for w in self.titel_nicht if kommt_vor(w, t)), None)
 
+    def gemieden(self, text: str) -> List[str]:
+        """Wörter aus `meiden`, die im Anzeigentext stehen."""
+        t = text.lower()
+        return [w for w in self.meiden if kommt_vor(w, t)]
+
     def firma_ausgeschlossen(self, firma: str) -> bool:
-        f = firma.lower()
-        return any(n.lower() in f for n in self.firmen_nicht)
+        """Rechtsform, Schreibweise und Leer-/Sonderzeichen egal:
+        „24/7 Sicherheit“ sperrt auch „24 / 7 Sicherheit GmbH & Co. KG“."""
+        f = f" {normalisiere_firma(firma)} "
+        return any(
+            normalisiere_firma(n) and f" {normalisiere_firma(n)} " in f
+            for n in self.firmen_nicht
+        )
 
     def ort_passt(self, km: Optional[int], remote: Optional[int]) -> Tuple[bool, str]:
         """(passt?, Begründung) aus Entfernung in km und Remote-Anteil in %."""

@@ -23,13 +23,18 @@ def schliesse_ohne_antwort(config: AppConfig) -> Optional[str]:
     )
 
 
+def notiz_zeilen(b: Dict) -> List[str]:
+    """Jede Notiz eine eingerückte Zeile (Notizen stehen untereinander)."""
+    return [f"     📝 {n}" for n in (b["notiz"] or "").splitlines()]
+
+
 def _zeile(b: Dict) -> str:
     tage = (datetime.now() - datetime.fromisoformat(b["datum_gesendet"])).days
     infos = [f"vor {tage} Tagen", "Portal" if not b["empfaenger"] else "Mail"]
     if b["telefon"]:
         infos.append(f"☎️ {b['telefon']}")
     zeile = f"   • {b['unternehmen']} – {b['position']} ({', '.join(infos)})"
-    return zeile + (f"\n     📝 {b['notiz']}" if b["notiz"] else "")
+    return "\n".join([zeile] + notiz_zeilen(b))
 
 
 def uebersicht(config: AppConfig) -> str:
@@ -59,6 +64,9 @@ def uebersicht(config: AppConfig) -> str:
     geghosted = sum(b["status"] == "geghosted" for b in alle)
     if geghosted:
         zeilen.append(f"👻 Ohne Antwort abgeschlossen: {geghosted}")
+    zurueck = sum(b["status"] == "zurueckgezogen" for b in alle)
+    if zurueck:
+        zeilen.append(f"↩️ Selbst zurückgezogen: {zurueck}")
     if len(zeilen) == 1:
         zeilen.append("\nNoch keine Bewerbungen gespeichert.")
     elif faellig:
@@ -73,6 +81,7 @@ STATUS_SYMBOL = {
     "einladung": "🎉",
     "absage": "📭",
     "geghosted": "👻",
+    "zurueckgezogen": "↩️",
 }
 
 
@@ -90,7 +99,6 @@ def alle_bewerbungen(config: AppConfig) -> str:
             f"{symbol} {datum}  {b['unternehmen']} – {b['position'] or '?'}"
             f" ({b['status']}, {kanal})"
         )
-        if b["notiz"]:
-            zeilen.append(f"     📝 {b['notiz']}")
+        zeilen += notiz_zeilen(b)
     zeilen.append("\n" + "  ".join(f"{s} {n}" for n, s in STATUS_SYMBOL.items()))
     return "\n".join(zeilen)

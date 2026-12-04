@@ -4,6 +4,7 @@ from src.database import BewerbungsDB
 from src.kriterien import Kriterien, huerden, quereinstieg_hinweise, remote_anteil
 from src.stellen import StellenDB, StellenSuche
 from src.stellen_ba import BAJobsuche, Fund
+from src.stellen_info import erkenne_stelle
 from src.vorschlaege import Vorschlaege
 from tests.conftest import FakeDialog
 
@@ -195,11 +196,12 @@ def test_ba_suche_liest_eckdaten():
 
 # ---------- VORSCHLÄGE ----------
 class FakeAgent:
-    client = None
-
     def __init__(self, bewerbung_id):
         self.bewerbung_id = bewerbung_id
         self.aufrufe = []
+
+    def erkenne_stelle(self, text):
+        return erkenne_stelle(text)
 
     def bewerben(self, text, firma, position, email, link=None):
         self.aufrufe.append((firma, position, email, link))
@@ -234,6 +236,7 @@ def test_vorschlaege_spaeter_und_abbruch(config):
     assert vorschlaege_mit(config, dialog, FakeAgent(None)).pruefe() == 0
     db = StellenDB(config.db_path)
     assert db.anzahl_vorschlaege() == 2  # beide kommen wieder
+    assert "2 Vorschlägen angesehen, 0 beworben, 2 warten" in dialog.ausgaben[-1]
 
     agent = FakeAgent(None)  # Bewerbung abgebrochen
     vorschlaege_mit(config, FakeDialog("b", "", "", "", None), agent).pruefe()
@@ -246,3 +249,61 @@ def test_ohne_kriterien_still_oder_mit_hinweis(config):
     assert dialog.ausgaben == []
     Vorschlaege(config, dialog).pruefe(automatisch=False)
     assert "kriterien.json" in dialog.text
+
+
+def test_gemiedene_woerter_kosten_punkte(config):
+    ba = FakeBA(
+        [fund("1"), fund("2", firma="Andere AG")],
+        {"1": FUELLTEXT, "2": "Arbeit im Schichtdienst (24/7)." + FUELLTEXT},
+    )
+    StellenSuche(config, kriterien(meiden=["Schichtdienst", "24/7"]), ba).lauf()
+    s = {x["ref"]: x for x in StellenDB(config.db_path)._alle()}
+    assert s["2"]["punkte"] == s["1"]["punkte"] - 30
+    assert "⚠️ „Schichtdienst“" in s["2"]["gruende"]
+
+
+def test_vorschlaege_einer_firma_kommen_als_eine_karte(config):
+    (config.data_dir / "kriterien.json").write_text(json.dumps({"plz": "12345"}))
+    funde = [
+        fund("a", firma="FERCHAU GmbH Niederlassung Bielefeld", quereinstieg=True),
+        fund(
+            "b",
+            titel="Linux-Admin (m/w/d)",
+            firma="FERCHAU GmbH Niederlassung Osnabrück",
+        ),
+        fund("c", firma="Andere AG"),
+    ]
+    texte = {r: TEXT_QUEREINSTIEG for r in "abc"}
+    suche = StellenSuche(config, kriterien(), FakeBA(funde, texte))
+    BewerbungsDB(config.db_path).insert_bewerbung(
+        "FERCHAU GmbH Niederlassung Herford", position="Helpdesk"
+    )
+    agent = FakeAgent(bewerbung_id=9)
+    # Karte 1 (FERCHAU): auf die zweite Stelle bewerben; Karte 2: Schluss
+    dialog = FakeDialog("2", "", "", "", "x")
+    Vorschlaege(config, dialog, suche=suche, agent=agent).pruefe()
+
+    assert dialog.text.count("🏢") == 2  # FERCHAU nur einmal, dann Andere AG
+    assert "2. Linux-Admin (m/w/d)" in dialog.text
+    assert "Läuft schon: Helpdesk bei FERCHAU GmbH Niederlassung Herford" in dialog.text
+    assert agent.aufrufe[0][1] == "Linux-Admin"
+    status = {s["ref"]: s["status"] for s in StellenDB(config.db_path)._alle()}
+    # Niederlassungen haben eigene Abläufe: die übrige Stelle kommt wieder
+    assert status == {"a": "vorgeschlagen", "b": "beworben", "c": "vorgeschlagen"}
+
+
+def test_andere_niederlassung_ist_nicht_schon_beworben(config):
+    BewerbungsDB(config.db_path).insert_bewerbung(
+        "FERCHAU GmbH Niederlassung Herford", position="IT-Support"
+    )
+    ba = FakeBA([fund("a", firma="FERCHAU GmbH Niederlassung Bielefeld")], {})
+    StellenSuche(config, kriterien(), ba).lauf()
+    assert StellenDB(config.db_path).ist_leer()  # ohne Text: nicht aussortiert
+
+
+def test_firma_ausgeschlossen_schreibweise_egal():
+    k = kriterien(firmen_nicht=["24 / 7 Sicherheit GmbH & Co. KG"])
+    assert k.firma_ausgeschlossen("24/7 Sicherheit GmbH & Co.KG")
+    assert k.firma_ausgeschlossen("24/7 SICHERHEIT Niederlassung Bielefeld")
+    assert not k.firma_ausgeschlossen("Sicherheit 24 GmbH")
+    assert not kriterien(firmen_nicht=["GmbH"]).firma_ausgeschlossen("Muster GmbH")

@@ -33,6 +33,7 @@ class Fund:
     remote: Optional[int] = None  # Prozent, falls angegeben
     quereinstieg: bool = False  # von der Firma als geeignet markiert
     minijob: bool = False
+    suchbegriff: str = ""  # über welchen Suchbegriff gefunden
 
 
 def _zahl(wert) -> Optional[int]:

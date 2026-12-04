@@ -29,6 +29,12 @@ SKILL_KEYWORDS = {
     "Django": ["django"],
     "Flask": ["flask"],
     "Spring Boot": ["spring boot", "spring-boot"],
+    # Mobile / Backend-as-a-Service
+    "Flutter": ["flutter"],
+    "Dart": ["dart"],
+    "FlutterFlow": ["flutterflow"],
+    "Supabase": ["supabase"],
+    "Firebase": ["firebase", "firestore"],
     # Datenbanken
     "SQL": ["sql"],
     "MySQL": ["mysql"],
@@ -211,20 +217,32 @@ class KompetenzenDB:
             return []
         return self.extract_from_text(text, quelle=f"zertifikat:{pdf_path.name}")
 
-    def print_uebersicht(self):
-        """Zeigt alle bekannten Kompetenzen."""
+    def uebersicht_text(self) -> str:
+        """Alle bekannten Kompetenzen, nach Stufe gruppiert."""
         alle = self.get_all_kompetenzen()
         if not alle:
-            print("📭 Noch keine Kompetenzen erfasst.")
-            return
+            return "📭 Noch keine Kompetenzen erfasst."
+        zeilen = [f"📚 Bekannte Kompetenzen ({len(alle)}):"]
+        for level in ("ja", "teilweise", "lernend", "nein"):
+            namen = [k["skill_name"] for k in alle if k["level"] == level]
+            if namen:
+                zeilen.append(f"\n{LEVEL_SYMBOL[level]} {level}: {', '.join(namen)}")
+        return "\n".join(zeilen)
 
-        print(f"\n📚 Bekannte Kompetenzen ({len(alle)}):")
-        print("=" * 60)
-        for k in alle:
-            level_icon = {
-                "ja": "✅",
-                "teilweise": "🟡",
-                "nein": "❌",
-                "lernend": "📖",
-            }.get(k["level"], "❓")
-            print(f"  {level_icon} {k['skill_name']:30} [{k['level']}] ({k['quelle']})")
+    def print_uebersicht(self):
+        print(self.uebersicht_text())
+
+
+LEVEL_SYMBOL = {"ja": "✅", "teilweise": "🟡", "lernend": "📖", "nein": "❌"}
+
+
+def skill_aus_eingabe(text: str) -> List[str]:
+    """Eingetippte Namen → bekannte Skills: genauer Name (Groß/klein egal)
+    oder per Stichwort („k8s“ → Kubernetes). Mehrere mit Komma."""
+    namen = {s.lower(): s for s in SKILL_KEYWORDS}
+    gefunden: List[str] = []
+    for teil in text.split(","):
+        teil = teil.strip()
+        treffer = [namen[teil.lower()]] if teil.lower() in namen else finde_skills(teil)
+        gefunden += [t for t in treffer if t not in gefunden]
+    return gefunden

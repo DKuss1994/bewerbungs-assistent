@@ -1,6 +1,7 @@
+from datetime import datetime
 from typing import List
 
-from src.dialog import Dialog
+from src.dialog import Dialog, waehle
 from src.kompetenzen import KompetenzenDB
 
 GUELTIGE_LEVEL = ["ja", "teilweise", "nein", "lernend"]
@@ -46,3 +47,21 @@ class KompetenzFrage:
                 dialog.zeige(
                     "      ⚠️ Ungültige Eingabe. Bitte ja/teilweise/nein/lernend eingeben."
                 )
+
+    def frage_veraltet(self, skills: List[str], dialog: Dialog) -> None:
+        """Skills, die schon länger auf „lernend“ stehen: wie weit bist du?
+        „lernend“ als Antwort heißt: in einem Monat wieder fragen."""
+        for skill in skills:
+            k = self.db.get_kompetenz(skill) or {}
+            seit = datetime.fromisoformat(k.get("datum_erfasst") or "2000-01-01")
+            antwort = waehle(
+                dialog,
+                f"📖 {skill} lernst du seit {seit:%d.%m.%Y} – wie weit bist du? "
+                "ja / teilweise / lernend (noch dabei) / nein: ",
+                GUELTIGE_LEVEL,
+            )
+            if antwort is None:
+                return
+            self.db.add_kompetenz(
+                skill, antwort, quelle="selbstauskunft", kontext=k.get("kontext") or ""
+            )

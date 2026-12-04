@@ -10,6 +10,20 @@ from src.erfolg import ErfolgsTracker
 from src.learning import LearningSystem
 
 
+def ergebnis_zeile(werte: Dict[str, int]) -> str:
+    """„2 Einladung(en), 5 Absage(n), 10 offen, 1 ohne Antwort – 2 von 18 (11 %)“."""
+    gesamt = sum(werte.values())
+    zeile = f"{werte['einladung']} Einladung(en), {werte['absage']} Absage(n)"
+    if werte.get("offen"):
+        zeile += f", {werte['offen']} offen"
+    if werte.get("ohne_antwort"):
+        zeile += f", {werte['ohne_antwort']} ohne Antwort"
+    if gesamt:
+        quote = round(werte["einladung"] / gesamt * 100)
+        zeile += f" – {werte['einladung']} von {gesamt} ({quote} %)"
+    return zeile
+
+
 class Analytics:
     def __init__(self, config: AppConfig):
         self.config = config
@@ -98,16 +112,14 @@ class Analytics:
             ("🎯 Erfolg nach Berufsrichtung", "berufsrichtung"),
             ("🧩 Erfolg nach Projekt im Lebenslauf", "projekte"),
             ("📊 Erfolg nach Passung zur Stelle", "passung"),
+            ("📮 Erfolg nach Art der Bewerbung", "art"),
+            ("🔎 Erfolg nach Suchbegriff", "suchbegriff"),
         ):
             if erfolg[schluessel]:
                 z.append(f"\n{titel}:")
                 namen = self._projekt_namen() if schluessel == "projekte" else {}
                 for name, werte in sorted(erfolg[schluessel].items()):
-                    z.append(
-                        f"   - {namen.get(name, name)}: {werte['einladung']} "
-                        f"Einladung(en), "
-                        f"{werte['absage']} Absage(n)"
-                    )
+                    z.append(f"   - {namen.get(name, name)}: {ergebnis_zeile(werte)}")
 
         learnings = LearningSystem(self.config.db_path).get_active_learnings()
         if learnings:

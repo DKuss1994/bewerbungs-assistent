@@ -73,7 +73,7 @@ def test_anrufen_ergebnis_wird_gespeichert(config):
     nach_id = {b["id"]: b for b in db.get_all_bewerbungen()}
     assert nach_id[einladung]["status"] == "einladung"
     assert nach_id[einladung]["anruf"] == date.today().isoformat()
-    assert nach_id[notiz]["notiz"] == "Rückruf nächste Woche"
+    assert nach_id[notiz]["notiz"].endswith(": Rückruf nächste Woche")
     assert nach_id[nie]["anruf"] == "nein"
     # „später“: erst in ein paar Tagen wieder, die anderen gar nicht mehr
     assert Anrufen(config, FakeDialog()).kandidaten() == []

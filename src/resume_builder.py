@@ -195,9 +195,10 @@ class ResumeBuilder:
 
     # ---------- PROJEKTE ----------
     def waehle_projekte(self, stellen_text: str) -> List[Dict]:
-        """Wählt 2–3 Projekte: Tag-Treffer in der Stelle + Bonus aus früheren Erfolgen."""
+        """Wählt 2–3 Projekte: Tag-Treffer in der Stelle + Bonus aus früheren
+        Erfolgen in derselben Berufsrichtung."""
         text_lower = stellen_text.lower()
-        bonus = self.erfolg.projekt_bonus()
+        bonus = self.erfolg.projekt_bonus(self.berufsrichtung.erkenne(stellen_text))
 
         bewertet = []
         for i, p in enumerate(self.projekte):

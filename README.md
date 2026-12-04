@@ -57,8 +57,11 @@ Daten in `demo/` und zeigt die ganze Pipeline:
 | 📧 **Nachfassen** | Nach 14 Tagen ohne Antwort eine Nachfass-Mail vorschlagen |
 | 📞 **Anrufen** | 7 Tage später Erinnerung mit Spickzettel, Ergebnis fließt in die Auswertung |
 | 👻 **Ghosting** | Nach 6 Wochen ohne Antwort automatisch abschließen – eine späte Antwort öffnet sie wieder |
-| 🧠 **Lernen** | Projekte, die zu Einladungen geführt haben, werden bevorzugt; Absagegründe werden zu Regeln fürs Anschreiben |
+| 🧠 **Lernen** | Projekte, die zu Einladungen geführt haben, werden bevorzugt (je Berufsrichtung getrennt); Absagegründe werden zu Regeln fürs Anschreiben, unklare werden einmal nachgefragt |
+| 📚 **Lernempfehlung** | Zählt, welche Skills die Stellen der letzten Monate fordern und welche fehlen – gebündelt zu Lernwegen (Projekt + Zertifikat) |
 | 🔍 **Stellensuche** | Neue Stellen über die Jobbörse der Bundesagentur für Arbeit, bewertet nach Entfernung, Remote-Anteil und Passung |
+| 🏢 **Initiativbewerbungen** | IT- und Software-Firmen in der Nähe aus Jobbörse und OpenStreetMap, Bewerbungsadresse von der Firmenseite |
+| 🛠️ **Pflege im Dialog** | Lebenslauf, Projekte, Zeugnisse, Kompetenzen, Suchbegriffe und Einträge per Terminal oder Chat ändern – mit Sicherungskopie |
 | 📱 **Telegram-Bot** | Anzeige vom Handy schicken, Daten per Knopf bestätigen, PDFs ansehen, senden; prüft nebenbei das Postfach |
 
 ## Pipeline
@@ -127,6 +130,10 @@ python -m src.main nachfassen          # Nachfass-Mails (mit Vorschau)
 python -m src.main anrufen             # Anruf-Spickzettel
 python -m src.main report              # Statistik und Gelerntes
 python -m src.main stellen             # neue Stellen vorschlagen
+python -m src.main initiativ           # Initiativbewerbungen an Firmen in der Nähe
+
+# Pflege-Menüs
+python -m src.main eintrag | lebenslauf | anlagen | kompetenzen | lernen | suche
 
 ```
 
@@ -161,8 +168,12 @@ Firma, Position und E-Mail per Knopf bestätigen, die PDFs ansehen und mit ✅ s
 | Befehl | |
 | :--- | :--- |
 | `/stellen` | Neue Stellen suchen und vorschlagen |
+| `/initiativ` | Initiativbewerbungen an IT-Firmen in der Nähe |
+| `/suche` | Suchbegriffe ansehen und erweitern |
 | `/offen` | Was läuft, was ist fällig |
 | `/alle` | Alle Bewerbungen auf einen Blick |
+| `/eintrag` · `/lebenslauf` · `/anlagen` · `/kompetenzen` | Selbst eintragen und pflegen |
+| `/lernen` | Lernempfehlung: was bringt die meisten Chancen? |
 | `/postfach` | Postfach prüfen, nachfassen, Anrufe |
 | `/report` | Statistik und Gelerntes |
 | `/cooldown` | Re-Bewerbungen prüfen |
@@ -177,7 +188,8 @@ pytest
 ## Tech-Stack
 
 Python 3.14 · SQLite · Ollama (Qwen 2.5) bzw. Mistral-API · WeasyPrint ·
-IMAP/SMTP · Telegram Bot API (direkt über `requests`) · Jobbörsen-API der BA · pytest ·
+IMAP/SMTP · Telegram Bot API (direkt über `requests`) · Jobbörsen-API der BA ·
+OpenStreetMap (Nominatim, Overpass) · pypdfium2 · pytest ·
 GitHub Actions
 
 ## Lizenz

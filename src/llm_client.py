@@ -3,6 +3,7 @@
 import json
 import os
 import re
+import threading
 import time
 from typing import List, Optional
 
@@ -26,6 +27,11 @@ STANDARD_TEXT_MODELLE = {
     "ollama": "qwen2.5:7b-instruct",
     "mistral": "mistral-small-latest",
 }
+
+# Modell fest in den RAM laden statt per mmap: bei knappem Speicher verdrängt das
+# System sonst die Gewichte, und ab Ollama 0.12 bricht das Schreiben dann auf
+# 0,5 Token/s ein (gemessen auf 7 GB RAM). Ältere Versionen laden ohnehin so.
+OLLAMA_OPTIONEN = {"use_mmap": False}
 
 
 class LLMError(RuntimeError):
@@ -117,6 +123,33 @@ class LLMClient:
                 return option
         return None
 
+    def vorladen(self, prompt_anfang: str = "Hallo", keep_alive: str = "5m") -> None:
+        """Lädt das Modell im Hintergrund, während der Nutzer noch Fragen beantwortet.
+        Kalt dauert das Laden bei knappem RAM teils über eine Minute – so fällt es
+        nicht mehr auf. prompt_anfang = fester Anfang des späteren Prompts: Ollama
+        hebt den verarbeiteten Anfang auf, der echte Aufruf spart das Einlesen.
+        Fehler werden ignoriert, der eigentliche Aufruf meldet sie ohnehin."""
+        if self.provider != "ollama":
+            return
+        payload = {
+            "model": self.model,
+            "messages": [
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": prompt_anfang},
+            ],
+            "stream": False,
+            "keep_alive": keep_alive,
+            "options": {"num_predict": 1, **OLLAMA_OPTIONEN},
+        }
+
+        def laden():
+            try:
+                requests.post(f"{self.ollama_url}/api/chat", json=payload, timeout=300)
+            except requests.exceptions.RequestException:
+                pass
+
+        threading.Thread(target=laden, daemon=True).start()
+
     def ist_verfuegbar(self) -> bool:
         """Prüft schnell, ob die KI erreichbar ist."""
         if self.provider == "mistral":
@@ -134,7 +167,7 @@ class LLMClient:
             "messages": messages,
             "stream": False,
             "keep_alive": self.keep_alive,
-            "options": {"temperature": temperature},
+            "options": {"temperature": temperature, **OLLAMA_OPTIONEN},
         }
         try:
             resp = requests.post(

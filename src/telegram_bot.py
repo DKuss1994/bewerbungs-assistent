@@ -20,6 +20,7 @@ import io
 import os
 import queue
 import re
+import sqlite3
 import sys
 import threading
 import traceback
@@ -30,16 +31,24 @@ from typing import List, Optional
 import requests
 
 from src.analytics import Analytics
+from src.anlagen import Anlagen
 from src.anrufen import Anrufen
 from src.config import PROJEKT_DIR, AppConfig
 from src.cooldown import CooldownManager
 from src.database import BewerbungsDB
 from src.dialog import Dialog
+from src.eintraege import Eintraege
 from src.imap_reader import ImapReader
+from src.initiativ import Initiativ
+from src.kompetenz_pflege import KompetenzPflege
+from src.kompetenzen import KompetenzenDB
+from src.lebenslauf_pflege import LebenslaufPflege
+from src.lernempfehlung import Lernempfehlung
 from src.main import BewerbungsAgent, erstelle_llm_client, frage_stellendaten
 from src.nachfassen import Nachfassen
-from src.stellen_info import erkenne_stelle
+from src.sicherung import sichere_datenbank
 from src.stellen_link import URL, lade_anzeige
+from src.such_pflege import SuchPflege
 from src.uebersicht import alle_bewerbungen, schliesse_ohne_antwort, uebersicht
 from src.vorschlaege import Vorschlaege
 
@@ -47,15 +56,26 @@ MAX_NACHRICHT = 4000  # Telegram erlaubt 4096 Zeichen
 ANTWORT_TIMEOUT = 6 * 3600  # so lange wartet eine Rückfrage, dann Abbruch
 ABBRECHEN = "/abbrechen"
 LEER = "\x00leer"  # Knopf „übernehmen“ – Telegram kann keine leeren Nachrichten
+DATEI = "\x00datei:"  # Antwort = Pfad einer hochgeladenen Datei
+KNOEPFE_PRO_ZEILE = 4
 INTERVALLE = {"taeglich": 1, "woechentlich": 7}  # Tage zwischen Postfach-Prüfungen
 LETZTE_PRUEFUNG = "postfach_geprueft"  # Schlüssel in der Tabelle "zustand"
 LETZTE_UEBERSICHT = "uebersicht_gesendet"
 LETZTE_SUCHE = "stellen_gesucht"
+LETZTE_LERNEMPFEHLUNG = "lernempfehlung_gesendet"
+LERNEMPFEHLUNG_TAGE = 30
 UEBERSICHT_TAGE = 7
 BEFEHLE = {
     "stellen": "Neue Stellen suchen und vorschlagen",
+    "initiativ": "Initiativbewerbungen an IT-Firmen in der Nähe",
+    "suche": "Suchbegriffe ansehen und erweitern",
     "offen": "Übersicht: was läuft, was ist fällig",
     "alle": "Alle Bewerbungen auf einen Blick",
+    "eintrag": "Selbst eintragen: Bewerbung, Status, Notiz",
+    "lebenslauf": "Lebenslauf bearbeiten",
+    "anlagen": "Zeugnisse & Zertifikate verwalten",
+    "kompetenzen": "Kompetenzen ansehen und ändern",
+    "lernen": "Lernempfehlung: was bringt die meisten Chancen?",
     "postfach": "Postfach prüfen, nachfassen, Anrufe",
     "report": "Statistik und Gelerntes",
     "cooldown": "Re-Bewerbungen prüfen",
@@ -74,6 +94,47 @@ KNOPF_TEXTE = {
     "i": "🙈 Ignorieren",
     "x": "🛑 Schluss",
     LEER: "⏎ Übernehmen / leer",
+    # Menüs (Lebenslauf, Anlagen, Einträge)
+    "neu": "➕ Neu",
+    "weg": "➖ Entfernen",
+    "zurueck": "↩️ Zurück",
+    "fertig": "✔️ Fertig",
+    "skills": "🛠️ Skills",
+    "projekte": "🧩 Projekte",
+    "profiltext": "📄 Profiltext",
+    "foto": "📷 Foto",
+    "vorlage": "🧾 Vorlage",
+    "vorschau": "👀 Vorschau",
+    "aendern": "✏️ Ändern",
+    "loeschen": "🗑️ Löschen",
+    "untertitel": "🏷️ Untertitel",
+    "profil": "📄 Profil",
+    "senden": "📤 Schicken",
+    "ersetzen": "📥 Ersetzen",
+    "hinzufuegen": "➕ Anhängen",
+    "seiten": "✂️ Seiten entfernen",
+    "zeigen": "📄 Zeigen",
+    "zeugnis": "📜 Zeugnis",
+    "zertifikat": "🎓 Zertifikat",
+    "einladung": "🎉 Einladung",
+    "absage": "📭 Absage",
+    "zurueckgezogen": "↩️ Zurückgezogen",
+    "offen": "⏳ Wieder offen",
+    "notiz": "📝 Notiz",
+    "mail": "📧 Mail",
+    "start": "📖 Fange ich an",
+    "nicht": "🙈 Nicht für mich",
+    "spaeter": "⏰ Später",
+    "portal": "🌐 Portal/sonstiges",
+    # Absage-Gründe (imap_reader.ABSAGE_GRUENDE)
+    "fehlende_erfahrung": "🕰️ Zu wenig Erfahrung",
+    "tech_stack": "🛠️ Technik fehlt",
+    "nicht_qualifiziert": "📋 Profil passt nicht",
+    "ueberqualifiziert": "🎓 Überqualifiziert",
+    "gehalt": "💶 Gehalt",
+    "team_fit": "👥 Team",
+    "zu_viele_bewerber": "📚 Zu viele Bewerber",
+    "sonstiges": "🤷 Kein Grund genannt",
 }
 
 
@@ -134,8 +195,12 @@ class TelegramDialog(Dialog):
         self.timeout = timeout
         self.antworten: "queue.Queue[str]" = queue.Queue()
         self.wartet = False
+        self.wartet_auf_datei = False
+        self.frage_id: Optional[int] = None  # Nachricht der offenen Frage
+        self.hat_gesprochen = False  # nur dann am Ende „Fertig“ melden
 
     def zeige(self, text: str) -> None:
+        self.hat_gesprochen = True
         # Trennlinien aus dem Terminal sehen auf dem Handy nur unruhig aus
         text = "\n".join(z for z in text.splitlines() if not re.fullmatch(r"=+", z))
         text = text.strip()
@@ -145,32 +210,80 @@ class TelegramDialog(Dialog):
             )
 
     def frage(self, text: str, optionen: Optional[List[str]] = None) -> Optional[str]:
-        knoepfe = optionen or [LEER]
-        tastatur = [
-            [{"text": KNOPF_TEXTE.get(o, o), "callback_data": o} for o in knoepfe]
+        knoepfe = [
+            {"text": KNOPF_TEXTE.get(o, o), "callback_data": o}
+            for o in (optionen or [LEER])
         ]
-        self.api.rufe(
+        # viele Knöpfe in einer Zeile werden auf dem Handy unlesbar schmal
+        breite = KNOEPFE_PRO_ZEILE if len(knoepfe) > KNOEPFE_PRO_ZEILE else len(knoepfe)
+        tastatur = [knoepfe[i : i + breite] for i in range(0, len(knoepfe), breite)]
+        self.hat_gesprochen = True
+        gesendet = self.api.rufe(
             "sendMessage",
             chat_id=self.chat_id,
             text=text.strip(),
             reply_markup={"inline_keyboard": tastatur},
         )
+        self.frage_id = gesendet.get("message_id")
         self.wartet = True
         try:
             antwort = self.antworten.get(timeout=self.timeout)
         except queue.Empty:
+            self._beantwortet(text, "⌛ Keine Antwort")
             self.zeige("⌛ Keine Antwort – Bewerbung abgebrochen.")
             return None
         finally:
             self.wartet = False
+        self._beantwortet(text, wahl_text(antwort))
         if antwort == ABBRECHEN:
             return None
         return "" if antwort == LEER else antwort.strip()
+
+    def _beantwortet(self, frage: str, vermerk: str) -> None:
+        """Knöpfe unter der Frage entfernen und die Wahl dazuschreiben – so sieht
+        man, dass der Druck angekommen ist, und alte Knöpfe verwirren nicht."""
+        if self.frage_id is None:
+            return
+        try:
+            self.api.rufe(
+                "editMessageText",
+                chat_id=self.chat_id,
+                message_id=self.frage_id,
+                text=f"{frage.strip()}\n\n{vermerk}"[:MAX_NACHRICHT],
+            )
+        except (RuntimeError, requests.RequestException):
+            pass  # nur Komfort – die Antwort selbst ist schon angekommen
+        self.frage_id = None
+
+    def frage_datei(self, text: str) -> Optional[Path]:
+        """Wartet auf einen Anhang (Datei oder Foto); die Hauptschleife lädt ihn
+        herunter und reicht den Pfad weiter. Tippen/„übernehmen“ = keine Datei."""
+        self.wartet_auf_datei = True
+        try:
+            antwort = self.frage(
+                f"{text}\n(Als Anhang schicken – oder ⏎ / {ABBRECHEN} für keine.)"
+            )
+        finally:
+            self.wartet_auf_datei = False
+        if antwort and antwort.startswith(DATEI):
+            return Path(antwort[len(DATEI) :])
+        if antwort:
+            self.zeige("📎 Das war keine Datei – nichts geändert.")
+        return None
 
     def zeige_dateien(self, pfade: List[Path]) -> None:
         for pfad in map(Path, pfade):
             if pfad.is_file():  # Ordner lassen sich nicht verschicken
                 self.api.sende_datei(self.chat_id, pfad)
+
+
+def wahl_text(antwort: str) -> str:
+    """Wie die Antwort unter der Frage vermerkt wird."""
+    if antwort == ABBRECHEN:
+        return "🛑 Abgebrochen"
+    if antwort.startswith(DATEI):
+        return "📎 Datei erhalten"
+    return f"👉 {KNOPF_TEXTE.get(antwort, antwort)}"
 
 
 def text_aus_pdf(daten: bytes) -> str:
@@ -229,11 +342,7 @@ class BewerbungsBot:
     # ---------- EINGEHENDE NACHRICHTEN ----------
     def verarbeite(self, update: dict) -> None:
         if "callback_query" in update:
-            knopf = update["callback_query"]
-            self.api.rufe("answerCallbackQuery", callback_query_id=knopf["id"])
-            chat_id = knopf["message"]["chat"]["id"]
-            if self._erlaubt(chat_id):
-                self._antwort(knopf["data"])
+            self._knopf(update["callback_query"])
             return
 
         nachricht = update.get("message")
@@ -253,19 +362,44 @@ class BewerbungsBot:
             return  # fremde Chats ignorieren
 
         text = nachricht.get("text", "")
+        anhang = "document" in nachricht or "photo" in nachricht
         if self._laeuft():
-            if self.dialog.wartet and len(text) >= 200:
+            if anhang:
+                if self.dialog.wartet and self.dialog.wartet_auf_datei:
+                    pfad = self._speichere_anhang(nachricht)
+                    if pfad:
+                        self._antwort(DATEI + str(pfad))
+                else:
+                    self._sende(
+                        "📎 Gerade erwarte ich keine Datei – bitte erst die "
+                        f"offene Frage beantworten (oder {ABBRECHEN})."
+                    )
+            elif self.dialog.wartet and len(text) >= 200:
                 # keine Antwort, sondern wohl eine neue Anzeige – nicht verschlucken
                 self._sende(
                     "❓ Bitte erst die offene Frage beantworten (oder "
                     f"{ABBRECHEN}), dann die Anzeige nochmal schicken."
                 )
-            elif self.dialog.wartet or text == ABBRECHEN:
+            elif text == ABBRECHEN:
+                self._antwort(text)
+            elif self.dialog.wartet and text.startswith("/"):
+                # Befehle (auch vertippte) sind nie eine Antwort
+                self._sende(
+                    f"❓ {text.split()[0]} geht gerade nicht – erst die offene Frage "
+                    f"beantworten oder mit {ABBRECHEN} abbrechen."
+                )
+            elif self.dialog.wartet:
                 self._antwort(text)
             else:
                 self._sende("⏳ Ich bin noch beschäftigt – einen Moment.")
             return
 
+        if "photo" in nachricht:
+            self._sende(
+                "📷 Wofür ist das Foto? Für ein Zeugnis erst /anlagen, für dein "
+                "Bewerbungsfoto erst /lebenslauf – dann nochmal schicken."
+            )
+            return
         if "document" in nachricht:
             text = self._lies_dokument(nachricht["document"])
             if text is None:
@@ -288,10 +422,47 @@ class BewerbungsBot:
             return
         self._starte_bewerbung(text, link)
 
+    def _knopf(self, knopf: dict) -> None:
+        """Ein Knopf zählt nur für die gerade offene Frage – ein alter Knopf weiter
+        oben im Chat würde sonst eine ganz andere Frage beantworten."""
+        nachricht = knopf.get("message", {})
+        aktiv = (
+            self._erlaubt(nachricht.get("chat", {}).get("id"))
+            and self._laeuft()
+            and self.dialog.wartet
+            and nachricht.get("message_id") == self.dialog.frage_id
+        )
+        hinweis = {} if aktiv else {"text": "⌛ Diese Frage ist schon erledigt."}
+        self.api.rufe("answerCallbackQuery", callback_query_id=knopf["id"], **hinweis)
+        if aktiv:
+            self._antwort(knopf["data"])
+
+    def _speichere_anhang(self, nachricht: dict) -> Optional[Path]:
+        """Lädt Datei oder Foto in den Eingangsordner (data/preview/eingang)."""
+        if "document" in nachricht:
+            file_id = nachricht["document"]["file_id"]
+            name = Path(nachricht["document"].get("file_name") or "datei").name
+        else:  # Fotos kommen in mehreren Größen – die größte nehmen
+            file_id = nachricht["photo"][-1]["file_id"]
+            name = f"foto_{datetime.now():%Y%m%d_%H%M%S}.jpg"
+        try:
+            daten = self.api.lade_datei(file_id)
+        except (requests.RequestException, RuntimeError) as e:
+            self._sende(f"❌ Datei kam nicht an ({e}) – bitte nochmal schicken.")
+            return None
+        ordner = self.config.preview_ordner / "eingang"
+        ordner.mkdir(parents=True, exist_ok=True)
+        pfad = ordner / name
+        pfad.write_bytes(daten)
+        return pfad
+
     def _lies_dokument(self, dokument: dict) -> Optional[str]:
         name = dokument.get("file_name", "").lower()
         if not name.endswith((".txt", ".pdf")):
-            self._sende("📎 Bitte die Anzeige als Text, .txt oder .pdf schicken.")
+            self._sende(
+                "📎 Bitte die Anzeige als Text, .txt oder .pdf schicken. "
+                "(Zeugnisse: /anlagen, Lebenslauf: /lebenslauf)"
+            )
             return None
         daten = self.api.lade_datei(dokument["file_id"])
         return (
@@ -328,6 +499,22 @@ class BewerbungsBot:
             self._starte(self._postfach_routine, False)
         elif befehl == "stellen":
             self._starte(self._stellen_routine, False)
+        elif befehl == "eintrag":
+            self._starte(lambda d: Eintraege(self.config, d).menue())
+        elif befehl == "lebenslauf":
+            self._starte(lambda d: LebenslaufPflege(self.config, d).menue())
+        elif befehl == "anlagen":
+            self._starte(lambda d: Anlagen(self.config, d).menue())
+        elif befehl == "kompetenzen":
+            self._starte(
+                lambda d: KompetenzPflege(KompetenzenDB(self.config.db_path), d).menue()
+            )
+        elif befehl == "lernen":
+            self._starte(lambda d: Lernempfehlung(self.config, d).pruefe())
+        elif befehl == "initiativ":
+            self._starte(lambda d: Initiativ(self.config, d).pruefe())
+        elif befehl == "suche":
+            self._starte(lambda d: SuchPflege(self.config, d).menue())
         else:
             self._sende(
                 "Schick mir eine Stellenanzeige: Text, Link oder .txt/.pdf – "
@@ -341,6 +528,14 @@ class BewerbungsBot:
         """Prüft das Postfach, wenn das Intervall seit der letzten Prüfung um ist,
         sonst einmal am Tag die Stellensuche. Die Zeitpunkte stehen in der DB –
         so zählen sie auch über Neustarts hinweg."""
+        try:  # einmal am Tag – die Datenbank ist das Gedächtnis des Agenten
+            gesichert = sichere_datenbank(
+                self.config.db_path, self.config.sicherungen_ordner
+            )
+            if gesichert:
+                print(f"💾 Datenbank gesichert: {gesichert.name}")
+        except (OSError, sqlite3.Error) as e:
+            print(f"⚠️ Datenbank-Sicherung fehlgeschlagen: {e}")
         if self.chat_id is None or self._laeuft():
             return
         if self.intervall_tage is not None and self._faellig(
@@ -360,7 +555,10 @@ class BewerbungsBot:
         self.db.setze_zustand(LETZTE_PRUEFUNG, datetime.now().isoformat())
         meldungen: List[str] = []
         ImapReader(
-            self.config, erstelle_llm_client(self.config), meldungen.append
+            self.config,
+            erstelle_llm_client(self.config),
+            meldungen.append,
+            dialog=dialog,
         ).check_postfach()
         neu = [m for m in meldungen if not m.startswith("📭")]
         if neu or not automatisch:  # automatisch nur melden, wenn es Neues gibt
@@ -372,6 +570,7 @@ class BewerbungsBot:
         Nachfassen(self.config, dialog).pruefe()
         Anrufen(self.config, dialog).pruefe()
         self._wochen_uebersicht(dialog, automatisch)
+        self._lernempfehlung(dialog, automatisch)
 
     def _wochen_uebersicht(self, dialog: TelegramDialog, automatisch: bool) -> None:
         """Einmal pro Woche – und nur, wenn gerade etwas läuft."""
@@ -391,6 +590,17 @@ class BewerbungsBot:
         ):
             self.db.setze_zustand(LETZTE_UEBERSICHT, datetime.now().isoformat())
             dialog.zeige(uebersicht(self.config))
+
+    def _lernempfehlung(self, dialog: TelegramDialog, automatisch: bool) -> None:
+        """Einmal im Monat – nur wenn es wirklich eine Empfehlung gibt."""
+        if not automatisch or not self._faellig(
+            LETZTE_LERNEMPFEHLUNG, LERNEMPFEHLUNG_TAGE
+        ):
+            return
+        lernen = Lernempfehlung(self.config, dialog)
+        if lernen.empfehlungen():
+            self.db.setze_zustand(LETZTE_LERNEMPFEHLUNG, datetime.now().isoformat())
+            lernen.pruefe()
 
     def _stellen_routine(self, dialog: TelegramDialog, automatisch: bool) -> None:
         self.db.setze_zustand(LETZTE_SUCHE, datetime.now().isoformat())
@@ -412,6 +622,11 @@ class BewerbungsBot:
         except Exception as e:
             traceback.print_exc()
             dialog.zeige(f"💥 Fehler: {e}")
+            return
+        if dialog.hat_gesprochen:  # stille Routinen bleiben still
+            dialog.zeige(
+                "🏁 Fertig – ich bin wieder frei für neue Anzeigen und Befehle."
+            )
 
     def _starte_bewerbung(self, stellen_text: str, link: Optional[str] = None) -> None:
         self._starte(self._bewerbung, stellen_text, link)
@@ -421,9 +636,7 @@ class BewerbungsBot:
     ) -> None:
         dialog.zeige("📥 Anzeige erhalten – ich lese sie …")
         agent = BewerbungsAgent(self.config, dialog=dialog)
-        info = frage_stellendaten(
-            erkenne_stelle(stellen_text, agent.client), dialog=dialog
-        )
+        info = frage_stellendaten(agent.erkenne_stelle(stellen_text), dialog=dialog)
         if info:
             agent.bewerben(
                 stellen_text, info.unternehmen, info.position, info.email, link=link

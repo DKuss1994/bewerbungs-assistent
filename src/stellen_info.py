@@ -20,7 +20,7 @@ RECHTSFORM = (
     r"(?:GmbH(?:\s*&\s*Co\.?\s*KG)?|gGmbH|AG(?:\s*&\s*Co\.?\s*KG)?|SE|KGaA|KG|"
     r"UG(?:\s*\(haftungsbeschränkt\))?|OHG|GbR|e\.\s?V\.|mbH|Inc\.?|Ltd\.?)"
 )
-# 1–4 großgeschriebene Wörter direkt vor der Rechtsform ("Dein Team der NORDLICHT GmbH")
+# 1–4 großgeschriebene Wörter direkt vor der Rechtsform ("Dein Team der Musterlogistik GmbH")
 FIRMA = re.compile(rf"((?:[A-ZÄÖÜ0-9][\w&.\-]*\s+){{1,4}}{RECHTSFORM})(?!\w)")
 ARBEITGEBER = re.compile(
     r"^\s*(?:Arbeitgeber|Unternehmen|Firma)\s*:\s*(.+)$", re.I | re.M

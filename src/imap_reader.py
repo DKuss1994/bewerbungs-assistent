@@ -10,6 +10,7 @@ from dotenv import load_dotenv
 
 from src.config import AppConfig
 from src.database import BewerbungsDB
+from src.dialog import Dialog, waehle
 from src.learning import LERN_REGELN, LearningSystem
 from src.llm_client import LLMClient
 
@@ -25,6 +26,19 @@ ABSAGE_GRUENDE = [
     "zu_viele_bewerber",
     "sonstiges",
 ]
+
+GRUND_TEXTE = {
+    "fehlende_erfahrung": "zu wenig Berufserfahrung",
+    "tech_stack": "fehlende Technik-Kenntnisse",
+    "nicht_qualifiziert": "passt nicht zum Anforderungsprofil",
+    "ueberqualifiziert": "überqualifiziert",
+    "gehalt": "Gehaltsvorstellung",
+    "team_fit": "passt nicht ins Team",
+    "zu_viele_bewerber": "zu viele Bewerber",
+    "sonstiges": "kein Grund genannt",
+}
+
+AUSZUG_LAENGE = 600  # so viel Mailtext zeigt die Rückfrage
 
 # Ohne KI: ein Grund zählt nur, wenn er ausdrücklich dasteht. Einzelwörter wie
 # "Profil", "Erfahrung" oder "Team" stehen in fast jeder Standard-Absage.
@@ -71,10 +85,13 @@ class ImapReader:
         config: AppConfig,
         client: Optional[LLMClient] = None,
         melde: Callable[[str], None] = print,
+        dialog: Optional[Dialog] = None,
     ):
-        """melde: wohin Meldungen gehen – Terminal (print) oder Chat."""
+        """melde: wohin Meldungen gehen – Terminal (print) oder Chat.
+        dialog: für Rückfragen (z.B. Absage-Grund); ohne → keine Rückfragen."""
         self.config = config
         self.melde = melde
+        self.dialog = dialog
         self.client = client
         self.db = BewerbungsDB(config.db_path)
         self.learning = LearningSystem(config.db_path)
@@ -134,18 +151,22 @@ class ImapReader:
 
         typ = self.erkenne_typ(f"{betreff}\n{body}")
         grund = self.kategorisiere_absage(body) if typ == "absage" else None
+        if grund == "sonstiges" and self.dialog:
+            grund = self._frage_grund(bewerbung, body)
 
+        neu = False
         if typ in ("absage", "einladung"):
-            self.db.add_rueckmeldung(bewerbung["id"], typ, grund)
+            neu = self.db.add_rueckmeldung(bewerbung["id"], typ, grund)
             regeln = {**LERN_REGELN, **self.config.profil.get("lern_regeln", {})}
-            if grund in regeln:
+            if neu and grund in regeln:
                 self.learning.add_learning("anschreiben", grund, regeln[grund])
         self.db.markiere_mail(message_id, bewerbung["id"])
 
         icon = {"absage": "❌", "einladung": "🎉"}.get(typ, "📨")
         self.melde(
             f"{icon} {bewerbung['unternehmen']} ({bewerbung['position']}): {typ}"
-            + (f" – Grund: {grund}" if grund else "")
+            + (f" – Grund: {GRUND_TEXTE.get(grund, grund)}" if grund else "")
+            + ("" if neu or typ == "sonstiges" else " (schon erfasst)")
         )
         return {
             "bewerbung_id": bewerbung["id"],
@@ -154,6 +175,24 @@ class ImapReader:
             "grund": grund,
             "betreff": betreff,
         }
+
+    def _frage_grund(self, bewerbung: Dict, body: str) -> str:
+        """Weder KI noch Phrasen haben einen Grund gefunden → kurz nachfragen.
+        Ohne Grund lernt der Agent aus der Absage nichts."""
+        if self.db.hat_rueckmeldung(bewerbung["id"], "absage"):
+            return "sonstiges"  # schon erfasst, nicht nochmal fragen
+        auszug = " ".join(body.split())
+        if len(auszug) > AUSZUG_LAENGE:
+            auszug = auszug[:AUSZUG_LAENGE] + " …"
+        liste = "\n".join(f"• {g}: {GRUND_TEXTE[g]}" for g in ABSAGE_GRUENDE)
+        antwort = waehle(
+            self.dialog,
+            f"📭 Absage von {bewerbung['unternehmen']} – ich finde keinen Grund.\n\n"
+            f"„{auszug}“\n\nSteht einer drin oder weißt du ihn?\n{liste}\n"
+            "(leer = keiner genannt) ",
+            ABSAGE_GRUENDE,
+        )
+        return antwort or "sonstiges"
 
     # ---------- KLASSIFIKATION (KI mit Keyword-Fallback) ----------
     def erkenne_typ(self, text: str) -> str:

@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 
 import pytest
 
@@ -92,6 +93,10 @@ class FakeLLM:
         self.antwort = antwort
         self.fehler = fehler
         self.prompts = []
+        self.vorgeladen = False
+
+    def vorladen(self, prompt_anfang="Hallo", keep_alive="5m"):
+        self.vorgeladen = prompt_anfang
 
     def generate(self, prompt, temperature=0.3, timeout=180):
         self.prompts.append(prompt)
@@ -123,6 +128,12 @@ class FakeDialog:
 
     def zeige_dateien(self, pfade):
         self.geoeffnet += list(pfade)
+
+    def frage_datei(self, text):
+        """Antwort ist ein Pfad (oder None/"" = keine Datei)."""
+        self.fragen.append((text, "datei"))
+        antwort = self.antworten.pop(0) if self.antworten else None
+        return Path(antwort) if antwort else None
 
     @property
     def text(self):

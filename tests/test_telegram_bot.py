@@ -27,7 +27,7 @@ class FakeAPI:
 
     def rufe(self, methode, http_timeout=30, **daten):
         self.gesendet.append((methode, daten))
-        return {}
+        return {"message_id": len(self.gesendet)}
 
     def sende_datei(self, chat_id, pfad):
         self.dateien.append(pfad)
@@ -41,9 +41,16 @@ def nachricht(text, chat=CHAT):
     return {"message": {"chat": {"id": chat}, "text": text}}
 
 
-def knopf(wert, chat=CHAT):
+def knopf(wert, chat=CHAT, bot=None, message_id=None):
+    """Ohne message_id: Knopf an der gerade offenen Frage des Bots."""
+    if message_id is None and bot and bot.dialog:
+        message_id = bot.dialog.frage_id
     return {
-        "callback_query": {"id": "1", "data": wert, "message": {"chat": {"id": chat}}}
+        "callback_query": {
+            "id": "1",
+            "data": wert,
+            "message": {"chat": {"id": chat}, "message_id": message_id},
+        }
     }
 
 
@@ -58,7 +65,42 @@ def test_dialog_frage_mit_knoepfen_und_leer():
 
     dialog.antworten.put("j")
     assert dialog.frage("Senden?", optionen=["j", "n", "o"]) == "j"
-    assert len(api.gesendet[1][1]["reply_markup"]["inline_keyboard"][0]) == 3
+    fragen = [d for m, d in api.gesendet if "reply_markup" in d]
+    assert len(fragen[1]["reply_markup"]["inline_keyboard"][0]) == 3
+
+
+def test_antwort_wird_unter_der_frage_vermerkt():
+    api = FakeAPI()
+    dialog = TelegramDialog(api, CHAT)
+    dialog.antworten.put("b")
+    dialog.frage("Was tun?", optionen=["b", "i"])
+    methode, daten = api.gesendet[-1]
+    assert methode == "editMessageText" and daten["message_id"] == 1
+    assert daten["text"] == "Was tun?\n\n👉 ✍️ Bewerben"
+    assert "reply_markup" not in daten  # Knöpfe verschwinden
+    assert dialog.frage_id is None
+
+
+def test_alter_knopf_beantwortet_keine_neue_frage(config):
+    api = FakeAPI()
+    bot = BewerbungsBot(config, api, CHAT)
+    bot._starte(lambda d: d.zeige(f"Antwort: {d.frage('?', optionen=['j', 'n'])}"))
+    warte_auf_frage(bot)
+    bot.verarbeite(knopf("n", message_id=12345))  # Knopf einer alten Nachricht
+    hinweis = api.gesendet[-1]
+    assert hinweis[0] == "answerCallbackQuery" and "erledigt" in hinweis[1]["text"]
+    assert bot.dialog.wartet
+    bot.verarbeite(knopf("j", bot=bot))
+    bot.thread.join(5)
+    assert "Antwort: j" in api.texte
+
+
+def test_stille_routine_meldet_kein_fertig(config):
+    api = FakeAPI()
+    bot = BewerbungsBot(config, api, CHAT)
+    bot._starte(lambda d: None)
+    bot.thread.join(5)
+    assert api.gesendet == []
 
 
 def test_dialog_abbrechen_und_timeout():
@@ -145,17 +187,18 @@ def test_ganze_bewerbung_per_chat(config, monkeypatch):
     bot.verarbeite(nachricht(ANZEIGE))
     for _ in ("Firma", "Position", "E-Mail"):  # erkannte Werte übernehmen
         warte_auf_frage(bot)
-        bot.verarbeite(knopf(LEER))
+        bot.verarbeite(knopf(LEER, bot=bot))
     warte_auf_frage(bot)
-    bot.verarbeite(knopf("o"))  # PDFs aufs Handy
+    bot.verarbeite(knopf("o", bot=bot))  # PDFs aufs Handy
     warte_auf_frage(bot)
-    bot.verarbeite(knopf("j"))
+    bot.verarbeite(knopf("j", bot=bot))
     bot.thread.join(20)
 
     assert gesendet[0][0] == "bewerbung@muster-it.de"
     assert [p.name for p in api.dateien][0] == "Lebenslauf_Muster_IT_GmbH.pdf"
     assert BewerbungsDB(config.db_path).get_all_bewerbungen()[0]["kanal"] == "email"
     assert any("Bewerbung gespeichert" in t for t in api.texte)
+    assert "Fertig" in api.texte[-1]  # man sieht, wann der Bot wieder frei ist
 
 
 # ---------- BEFEHLE UND POSTFACH ----------
@@ -283,3 +326,124 @@ def test_api_wiederholt_bei_verbindungsabbruch(monkeypatch):
         assert False, "hätte aufgeben müssen"
     except requests.ConnectionError:
         assert len(versuche) == 3
+
+
+# ---------- DATEIEN IM DIALOG (Lebenslauf, Anlagen) ----------
+def dokument(name, chat=CHAT):
+    return {
+        "message": {
+            "chat": {"id": chat},
+            "document": {"file_id": "f1", "file_name": name},
+        }
+    }
+
+
+def test_datei_wird_an_wartende_dateifrage_gereicht(config):
+    api = FakeAPI()
+    api.lade_datei = lambda file_id: b"%PDF-1.4 neu"
+    bot = BewerbungsBot(config, api, CHAT)
+    ergebnis = []
+    bot._starte(lambda d: ergebnis.append(d.frage_datei("Schick das Zeugnis")))
+    warte_auf_frage(bot)
+
+    bot.verarbeite(dokument("Zeugnis.pdf"))
+    bot.thread.join(5)
+
+    assert ergebnis[0].name == "Zeugnis.pdf"
+    assert ergebnis[0].read_bytes() == b"%PDF-1.4 neu"
+
+
+def test_datei_ohne_dateifrage_wird_nicht_als_antwort_genommen(config):
+    api = FakeAPI()
+    bot = BewerbungsBot(config, api, CHAT)
+    ergebnis = []
+    bot._starte(lambda d: ergebnis.append(d.frage("Firma?")))
+    warte_auf_frage(bot)
+
+    bot.verarbeite(dokument("x.pdf"))
+    assert "erwarte ich keine Datei" in api.texte[-1]
+    bot.verarbeite(knopf(LEER, bot=bot))
+    bot.thread.join(5)
+    assert ergebnis == [""]
+
+
+def test_text_statt_datei_aendert_nichts(config):
+    api = FakeAPI()
+    bot = BewerbungsBot(config, api, CHAT)
+    ergebnis = []
+    bot._starte(lambda d: ergebnis.append(d.frage_datei("Foto?")))
+    warte_auf_frage(bot)
+    bot.verarbeite(nachricht("hier"))
+    bot.thread.join(5)
+    assert ergebnis == [None] and "keine Datei" in api.texte[-2]
+
+
+def test_viele_knoepfe_in_mehreren_zeilen():
+    api = FakeAPI()
+    dialog = TelegramDialog(api, CHAT)
+    dialog.antworten.put("fertig")
+    dialog.frage("Menü", optionen=["a", "b", "c", "d", "e", "fertig"])
+    zeilen = api.gesendet[0][1]["reply_markup"]["inline_keyboard"]
+    assert [len(z) for z in zeilen] == [4, 2]
+
+
+def test_neue_befehle_starten_menues(config):
+    api = FakeAPI()
+    bot = BewerbungsBot(config, api, CHAT)
+    bot.verarbeite(nachricht("/lebenslauf"))
+    warte_auf_frage(bot)
+    assert "Lebenslauf – was ändern?" in api.texte[-1]
+    bot.verarbeite(nachricht("/abbrechen"))
+    bot.thread.join(5)
+
+    bot.verarbeite(nachricht("/eintrag"))
+    warte_auf_frage(bot)
+    assert "Bewerbung nachtragen" in api.texte[-1]
+    bot.verarbeite(nachricht("/abbrechen"))
+    bot.thread.join(5)
+
+
+def test_foto_ohne_menue_gibt_hinweis(config):
+    api = FakeAPI()
+    bot = BewerbungsBot(config, api, CHAT)
+    bot.verarbeite({"message": {"chat": {"id": CHAT}, "photo": [{"file_id": "p"}]}})
+    assert "/anlagen" in api.texte[-1] and not bot._laeuft()
+
+
+def test_lernempfehlung_hoechstens_monatlich(config, monkeypatch):
+    from src.lernempfehlung import Lernempfehlung
+
+    aufrufe = []
+    monkeypatch.setattr(Lernempfehlung, "empfehlungen", lambda self: ["x"])
+    monkeypatch.setattr(Lernempfehlung, "pruefe", lambda self: aufrufe.append(1))
+    bot = BewerbungsBot(config, FakeAPI(), CHAT)
+    dialog = TelegramDialog(bot.api, CHAT)
+
+    bot._lernempfehlung(dialog, automatisch=False)  # /postfach von Hand: nicht
+    bot._lernempfehlung(dialog, automatisch=True)
+    bot._lernempfehlung(dialog, automatisch=True)  # gleicher Monat: nicht nochmal
+    assert aufrufe == [1]
+
+
+def test_befehl_kompetenzen(config):
+    api = FakeAPI()
+    bot = BewerbungsBot(config, api, CHAT)
+    bot.verarbeite(nachricht("/kompetenzen"))
+    warte_auf_frage(bot)
+    assert "Kompetenz ändern" in api.texte[-1]
+    bot.verarbeite(knopf(LEER, bot=bot))
+    bot.thread.join(5)
+
+
+def test_vertippter_befehl_ist_keine_antwort(config):
+    api = FakeAPI()
+    bot = BewerbungsBot(config, api, CHAT)
+    ergebnis = []
+    bot._starte(lambda d: ergebnis.append(d.frage("Position?")))
+    warte_auf_frage(bot)
+
+    bot.verarbeite(nachricht("/abrechen"))
+    assert bot.dialog.wartet and "/abrechen geht gerade nicht" in api.texte[-1]
+    bot.verarbeite(nachricht("/abbrechen"))
+    bot.thread.join(5)
+    assert ergebnis == [None]

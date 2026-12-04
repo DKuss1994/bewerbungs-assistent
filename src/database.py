@@ -33,10 +33,20 @@ NEUE_SPALTEN = {
     "anruf": "TEXT",  # Datum des Anrufs oder "nein"
     "anruf_erinnert": "TEXT",  # Datum der letzten Anruf-Erinnerung
     "notiz": "TEXT",  # z.B. Ergebnis des Anrufs
+    "art": "TEXT",  # "stelle" (auf eine Anzeige) oder "initiativ"
 }
 
 # Rechtsform-Zusätze, die beim Firmen-Abgleich ignoriert werden
 RECHTSFORMEN = r"\b(gmbh|ag|kg|se|ug|mbh|co|inc|ltd|e\.?v)\b"
+# „FERCHAU GmbH Niederlassung Bielefeld“ gehört zur selben Firma wie die in
+# Osnabrück – Niederlassungen haben aber oft eigene Ansprechpartner und Abläufe.
+# Deshalb nur zum Bündeln in der Anzeige, nicht für Cooldown/Duplikate.
+STANDORT = r"\b(zweig)?(niederlassung|standort|filiale|geschäftsstelle)\b.*$"
+
+
+def firmen_gruppe(name: str) -> str:
+    """Firmenname ohne Standort-Zusatz: „FERCHAU GmbH Niederlassung X“ → „ferchau“."""
+    return normalisiere_firma(re.sub(STANDORT, " ", name.lower()))
 
 
 def normalisiere_firma(name: str) -> str:
@@ -117,10 +127,21 @@ class BewerbungsDB:
                     datum TEXT DEFAULT CURRENT_TIMESTAMP
                 )
             """)
+            # Früher doppelt erfasste Rückmeldungen (gleiche Bewerbung, gleicher
+            # Typ) aufräumen – die erste bleibt
+            conn.execute(
+                "DELETE FROM rueckmeldungen WHERE id NOT IN "
+                "(SELECT MIN(id) FROM rueckmeldungen GROUP BY bewerbung_id, typ)"
+            )
             vorhandene = {r[1] for r in conn.execute("PRAGMA table_info(bewerbungen)")}
             for spalte, typ in NEUE_SPALTEN.items():
                 if spalte not in vorhandene:
                     conn.execute(f"ALTER TABLE bewerbungen ADD COLUMN {spalte} {typ}")
+            if "art" not in vorhandene:  # ältere Einträge: an der Position erkennen
+                conn.execute(
+                    "UPDATE bewerbungen SET art = CASE WHEN lower(position) "
+                    "LIKE 'initiativ%' THEN 'initiativ' ELSE 'stelle' END"
+                )
             conn.commit()
 
     def insert_bewerbung(
@@ -129,7 +150,7 @@ class BewerbungsDB:
         branche: str = "Unbekannt",
         position: str = "",
         tech_stack: str = "",
-        agent_score: int = 50,
+        agent_score: Optional[int] = 50,
         berufsrichtung: str = "",
         projekte: Optional[List[str]] = None,
         skills_gefordert: Optional[List[str]] = None,
@@ -139,9 +160,13 @@ class BewerbungsDB:
         telefon: str = "",
         ansprechpartner: str = "",
         link: str = "",
+        datum: Optional[datetime] = None,
+        art: str = "stelle",
     ) -> int:
-        """previous_id: frühere Bewerbung bei derselben Firma (Re-Bewerbung)."""
-        now = datetime.now()
+        """previous_id: frühere Bewerbung bei derselben Firma (Re-Bewerbung).
+        datum: wann beworben wurde (Standard: jetzt; von Hand nachgetragene
+        Bewerbungen können älter sein)."""
+        now = datum or datetime.now()
         with verbinde(self.db_path) as conn:
             cursor = conn.execute(
                 """
@@ -150,8 +175,8 @@ class BewerbungsDB:
                     wochentag_gesendet, monat_gesendet, agent_self_score, 
                     is_reapply, previous_id, cooldown_until,
                     berufsrichtung, projekte, skills_gefordert, empfaenger, kanal,
-                    telefon, ansprechpartner, link
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    telefon, ansprechpartner, link, art
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
                 (
                     now.isoformat(),
@@ -173,6 +198,7 @@ class BewerbungsDB:
                     telefon,
                     ansprechpartner,
                     link,
+                    art,
                 ),
             )
             conn.commit()
@@ -181,7 +207,9 @@ class BewerbungsDB:
     def get_all_bewerbungen(self) -> List[Dict]:
         with verbinde(self.db_path) as conn:
             conn.row_factory = sqlite3.Row
-            cursor = conn.execute("SELECT * FROM bewerbungen ORDER BY id DESC")
+            cursor = conn.execute(
+                "SELECT * FROM bewerbungen ORDER BY datum_gesendet DESC, id DESC"
+            )
             return [dict(row) for row in cursor.fetchall()]
 
     def update_status(self, bewerbung_id: int, neuer_status: str):
@@ -226,10 +254,22 @@ class BewerbungsDB:
 
     def add_rueckmeldung(
         self, bewerbung_id: int, typ: str, grund: Optional[str] = None
-    ) -> None:
-        """Speichert eine Rückmeldung (absage/einladung) und setzt den Status."""
+    ) -> bool:
+        """Speichert eine Rückmeldung (absage/einladung) und setzt den Status.
+        Je Bewerbung zählt jeder Typ nur einmal (zwei Mails zur selben Absage
+        würden sonst Report und Projekt-Bonus verfälschen) → dann False."""
         now = datetime.now()
         with verbinde(self.db_path) as conn:
+            conn.execute(
+                "UPDATE bewerbungen SET status = ? WHERE id = ?", (typ, bewerbung_id)
+            )
+            schon_da = conn.execute(
+                "SELECT 1 FROM rueckmeldungen WHERE bewerbung_id = ? AND typ = ?",
+                (bewerbung_id, typ),
+            ).fetchone()
+            if schon_da:
+                conn.commit()
+                return False
             row = conn.execute(
                 "SELECT datum_gesendet FROM bewerbungen WHERE id = ?", (bewerbung_id,)
             ).fetchone()
@@ -242,10 +282,16 @@ class BewerbungsDB:
             """,
                 (bewerbung_id, now.isoformat(), typ, dauer, grund),
             )
-            conn.execute(
-                "UPDATE bewerbungen SET status = ? WHERE id = ?", (typ, bewerbung_id)
-            )
             conn.commit()
+            return True
+
+    def hat_rueckmeldung(self, bewerbung_id: int, typ: str) -> bool:
+        with verbinde(self.db_path) as conn:
+            row = conn.execute(
+                "SELECT 1 FROM rueckmeldungen WHERE bewerbung_id = ? AND typ = ?",
+                (bewerbung_id, typ),
+            ).fetchone()
+            return row is not None
 
     def mail_verarbeitet(self, message_id: str) -> bool:
         with verbinde(self.db_path) as conn:
@@ -330,6 +376,27 @@ class BewerbungsDB:
                 self.update_status(b["id"], "geghosted")
                 geschlossen.append(b)
         return geschlossen
+
+    def get_bewerbung(self, bewerbung_id: int) -> Optional[Dict]:
+        with verbinde(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            row = conn.execute(
+                "SELECT * FROM bewerbungen WHERE id = ?", (bewerbung_id,)
+            ).fetchone()
+            return dict(row) if row else None
+
+    def notiz_hinzufuegen(self, bewerbung_id: int, text: str) -> None:
+        """Hängt eine Notiz mit Datum an – frühere Notizen bleiben erhalten."""
+        zeile = f"{datetime.now():%d.%m.%y}: {' '.join(text.split())}"
+        with verbinde(self.db_path) as conn:
+            conn.execute(
+                """UPDATE bewerbungen SET notiz = CASE
+                       WHEN notiz IS NULL OR notiz = '' THEN ?
+                       ELSE notiz || char(10) || ? END
+                   WHERE id = ?""",
+                (zeile, zeile, bewerbung_id),
+            )
+            conn.commit()
 
     def setze_feld(self, bewerbung_id: int, spalte: str, wert: str) -> None:
         """Setzt eine der nachgerüsteten Spalten (z.B. anruf, notiz)."""

@@ -8,7 +8,7 @@ from tests.conftest import FakeDialog
 
 
 def test_ordnername_ohne_leerzeichen():
-    assert ordnername("ABC GmbH") == "ABC_GmbH"
+    assert ordnername("ANG GmbH") == "ANG_GmbH"
     assert ordnername("  Müller & Söhne  GmbH ") == "Müller_Söhne_GmbH"
     assert ordnername("A/B: C") == "A_B_C"
 
@@ -137,3 +137,29 @@ def test_kontakt_link_und_anzeige_werden_gespeichert(agent, config):
     )
     ordner = config.bewerbungen_ordner / "Firma"
     assert (ordner / "Stellenanzeige.txt").read_text(encoding="utf-8") == anzeige
+
+
+def test_textmodell_laedt_schon_waehrend_der_fragen(agent):
+    """Das langsame Textmodell wird vor den Kompetenz-Fragen vorgeladen."""
+    from tests.conftest import FakeLLM
+
+    agent.cover_letter.client = llm = FakeLLM(fehler=RuntimeError("egal"))
+    geladen_vor_frage = []
+    agent.gap_check.finde_luecken = lambda text: geladen_vor_frage.append(
+        bool(llm.vorgeladen)
+    ) or pytest.fail("Stopp")
+    with pytest.raises(pytest.fail.Exception):
+        agent.bewerben("Java", "Firma GmbH", "Admin", None)
+    assert geladen_vor_frage == [True]
+
+
+def test_vorgeladener_prompt_ist_anfang_des_echten(agent):
+    """Nur dann kann Ollama den schon eingelesenen Anfang wiederverwenden."""
+    from tests.conftest import FakeLLM
+
+    agent.cover_letter.client = llm = FakeLLM()
+    agent.cover_letter.vorladen()
+    projekte = [{"name": "Tool", "tech": "Python", "beschreibung": "Macht etwas."}]
+    agent.cover_letter._get_projekte_text("Java", projekte)
+    assert llm.prompts[0].startswith(llm.vorgeladen)
+    assert "Tool (Python)" in llm.prompts[0][len(llm.vorgeladen) :]

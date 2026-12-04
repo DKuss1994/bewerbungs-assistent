@@ -4,7 +4,6 @@
 import sys
 
 from src.main import BewerbungsAgent, frage_stellendaten, ordnername
-from src.stellen_info import erkenne_stelle
 from src.stellen_link import lies_anzeige
 
 
@@ -12,9 +11,7 @@ def preview(stelle_file: str, unternehmen: str = "", position: str = ""):
     agent = BewerbungsAgent()
     stellen_text = lies_anzeige(stelle_file)
     if not (unternehmen and position):
-        info = frage_stellendaten(
-            erkenne_stelle(stellen_text, agent.client), mit_email=False
-        )
+        info = frage_stellendaten(agent.erkenne_stelle(stellen_text), mit_email=False)
         if not info:
             sys.exit(1)
         unternehmen, position = info.unternehmen, info.position

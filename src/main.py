@@ -10,17 +10,22 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 from src.analytics import Analytics
+from src.anlagen import Anlagen, sammle_anlagen
 from src.anrufen import Anrufen
 from src.config import AppConfig
 from src.cooldown import CooldownManager
 from src.cover_letter import CoverLetterGenerator
-from src.database import BewerbungsDB
-from src.dialog import Dialog, TerminalDialog
+from src.database import BewerbungsDB, normalisiere_firma
+from src.dialog import Dialog, TerminalDialog, frage_email
+from src.eintraege import Eintraege
 from src.email_handler import EmailHandler
 from src.gap_check import GapCheck
 from src.imap_reader import ImapReader
 from src.kompetenz_frage import KompetenzFrage
+from src.kompetenz_pflege import KompetenzPflege, veraltet
 from src.kompetenzen import KompetenzenDB
+from src.lebenslauf_pflege import LebenslaufPflege
+from src.lernempfehlung import Lernempfehlung
 from src.llm_client import LLMClient
 from src.nachfassen import Nachfassen
 from src.resume_builder import ResumeBuilder, skill_name
@@ -32,6 +37,7 @@ from src.stellen_info import (
     finde_telefon,
 )
 from src.stellen_link import URL, lies_anzeige
+from src.such_pflege import SuchPflege
 from src.uebersicht import alle_bewerbungen, schliesse_ohne_antwort, uebersicht
 
 NUTZUNG = """❌ Nutzung:
@@ -44,8 +50,14 @@ NUTZUNG = """❌ Nutzung:
   python -m src.main anrufen       Anruf-Erinnerungen mit Spickzettel (nach Nachfass-Mail ohne Antwort)
   python -m src.main offen         Übersicht: was läuft, was ist fällig
   python -m src.main alle          Alle Bewerbungen auf einen Blick
-  python -m src.main kompetenzen   Bekannte Kompetenzen anzeigen
+  python -m src.main kompetenzen   Kompetenzen anzeigen und ändern
+  python -m src.main initiativ     Initiativbewerbungen an IT-Firmen in der Nähe
+  python -m src.main suche         Suchbegriffe der Stellensuche ansehen und erweitern
+  python -m src.main lernen        Lernempfehlung: welche Lücken kosten dich am meisten Chancen
   python -m src.main stellen       Neue Stellen suchen und zum Bewerben vorschlagen (data/kriterien.json)
+  python -m src.main eintrag       Eigener Eintrag: Bewerbung nachtragen, Status oder Notiz setzen
+  python -m src.main lebenslauf    Lebenslauf bearbeiten: Skills, Projekte, Profiltext, Foto, Vorlage
+  python -m src.main anlagen       Zeugnisse und Zertifikate: anhängen, Seiten entfernen, löschen
 
 Beispiel: python -m src.main Stellenanzeigen/firma.txt"""
 
@@ -71,18 +83,46 @@ def erstelle_llm_client(config: AppConfig) -> Optional[LLMClient]:
     return client
 
 
-def frage_email(dialog: Dialog, frage: str) -> Optional[str]:
-    """Fragt so lange, bis eine gültige Adresse kommt – Tippfehler fallen
-    so vor dem Versand auf. "" = keine Adresse, None = Abbruch."""
-    while True:
-        antwort = dialog.frage(frage)
-        if not antwort:
-            return antwort
-        if re.fullmatch(EMAIL, antwort.strip()):
-            return antwort.strip()
-        dialog.zeige(
-            f"❌ „{antwort}“ ist keine gültige E-Mail-Adresse – bitte nochmal."
-        )
+# Mailtext für Initiativbewerbungen, falls profil.json keinen eigenen hat
+EMAIL_INITIATIV = {
+    "betreff": "Initiativbewerbung – {position} - {name}",
+    "text": "Sehr geehrte Damen und Herren,\n\n"
+    "hiermit bewerbe ich mich initiativ bei {unternehmen} für eine Tätigkeit "
+    "im Bereich {position}.\n\nMeine Bewerbungsunterlagen finden Sie im "
+    "Anhang.\n\nIch freue mich auf Ihre Rückmeldung.\n\n"
+    "Mit freundlichen Grüßen\n{name}",
+}
+
+BESTAETIGUNGEN = {"j", "ja", "n", "nein", "ok", "x"}
+
+
+def ist_versehen(antwort: str) -> bool:
+    """Antwort, die kein Firmen- oder Stellenname sein kann: ein Befehl, ein
+    einzelnes Zeichen oder eine Bestätigung wie „j“."""
+    a = antwort.strip()
+    return a.startswith("/") or len(a) < 2 or a.lower() in BESTAETIGUNGEN
+
+
+def pruefe_unterlagen(
+    stellen_text: str, unternehmen: str, position: str, anschreiben: str, art: str
+) -> List[str]:
+    """Warnungen für die Vorschau: was so wohl nicht rausgehen sollte."""
+    warnungen = []
+    for label, wert in (("Firma", unternehmen), ("Position", position)):
+        if ist_versehen(wert):
+            warnungen.append(f"{label} „{wert}“ sieht nach einem Versehen aus")
+    if art == "stelle":
+        text = stellen_text.lower()
+        firma = [w for w in normalisiere_firma(unternehmen).split() if len(w) >= 3]
+        if firma and not any(w in text for w in firma):
+            warnungen.append(f"„{unternehmen}“ kommt in der Anzeige nicht vor")
+        woerter = [w for w in re.findall(r"\w{4,}", position.lower())]
+        if woerter and not any(w in text for w in woerter):
+            warnungen.append(f"„{position}“ kommt in der Anzeige nicht vor")
+    rest = re.findall(r"\{\w+\}", anschreiben)
+    if rest:
+        warnungen.append(f"Platzhalter im Anschreiben nicht gefüllt: {', '.join(rest)}")
+    return warnungen
 
 
 def frage_stellendaten(
@@ -95,11 +135,20 @@ def frage_stellendaten(
     werte = {}
     for attr, label in [("unternehmen", "Firma"), ("position", "Position")]:
         vorschlag = getattr(info, attr) or ""
-        antwort = dialog.frage(
-            f"   {label} [{vorschlag}]: " if vorschlag else f"   {label} ❓: "
-        )
-        if antwort is None:
-            return None
+        while True:
+            antwort = dialog.frage(
+                f"   {label} [{vorschlag}]: " if vorschlag else f"   {label} ❓: "
+            )
+            if antwort is None:
+                return None
+            if not antwort or not ist_versehen(antwort):
+                break
+            # landet sonst wörtlich im Anschreiben („Bewerbung als x bei j“)
+            dialog.zeige(
+                f"❓ „{antwort.strip()}“ als {label}? Das sieht nach einem Versehen "
+                "aus – bitte den Namen eintippen"
+                + (" oder ⏎ für den Vorschlag." if vorschlag else ".")
+            )
         werte[attr] = antwort or vorschlag
         if not werte[attr]:
             dialog.zeige(f"❌ {label} fehlt – Abbruch.")
@@ -119,21 +168,31 @@ def frage_stellendaten(
 
 def ordnername(unternehmen: str) -> str:
     """Firmenname als Ordner-/Dateiname: ohne Leerzeichen und Sonderzeichen,
-    damit man im Terminal ohne Anführungszeichen hineinkommt ("ABC GmbH" → "ABC_GmbH").
+    damit man im Terminal ohne Anführungszeichen hineinkommt ("ANG GmbH" → "ANG_GmbH").
     """
     return re.sub(r"[^\w.\-]+", "_", unternehmen).strip("_")
 
 
-def sammle_anlagen(config: AppConfig) -> List[Path]:
-    """Zeugnisse + Zertifikate – jede Datei nur einmal, auch wenn beide
-    Ordner (z.B. per Symlink) auf dasselbe Verzeichnis zeigen."""
-    gesehen, anlagen = set(), []
-    for ordner in (config.zeugnisse_ordner, config.zertifikate_ordner):
-        for pfad in sorted(ordner.glob("*.pdf")):
-            if pfad.resolve() not in gesehen:
-                gesehen.add(pfad.resolve())
-                anlagen.append(pfad)
-    return anlagen
+def bewerbungsordner(
+    basis: Path, unternehmen: str, position: str, stellen_text: str
+) -> Path:
+    """Ordner für eine Bewerbung. Gibt es den Firmenordner schon mit einer
+    anderen Anzeige (zweite Bewerbung bei derselben Firma), bekommt die neue
+    einen eigenen Ordner mit der Position im Namen – sonst würde sie die
+    Unterlagen der ersten überschreiben."""
+    kandidaten = [
+        ordnername(unternehmen),
+        f"{ordnername(unternehmen)}_{ordnername(position)[:60]}",
+    ]
+    kandidaten += [f"{kandidaten[1]}_{i}" for i in range(2, 100)]
+    for name in kandidaten:
+        ordner = basis / name
+        anzeige = ordner / "Stellenanzeige.txt"
+        if not ordner.exists() or not any(ordner.iterdir()):
+            return ordner
+        if anzeige.is_file() and anzeige.read_text(encoding="utf-8") == stellen_text:
+            return ordner  # dieselbe Bewerbung nochmal (z.B. nach Abbruch)
+    raise RuntimeError(f"Kein freier Ordner für {unternehmen} in {basis}")
 
 
 class BewerbungsAgent:
@@ -168,21 +227,38 @@ class BewerbungsAgent:
         )
         self.kompetenzen.extract_from_text(text, quelle="profil")
 
+    def erkenne_stelle(self, stellen_text: str) -> StellenInfo:
+        """Stellendaten erkennen (evtl. mit dem kleinen Modell) – danach schon das
+        Textmodell vorladen, während die Daten bestätigt werden."""
+        info = erkenne_stelle(stellen_text, self.client)
+        self.cover_letter.vorladen()
+        return info
+
     # ---------- UNTERLAGEN ----------
     def erstelle_unterlagen(
-        self, stellen_text: str, unternehmen: str, position: str, ausgabe_ordner: Path
+        self,
+        stellen_text: str,
+        unternehmen: str,
+        position: str,
+        ausgabe_ordner: Path,
+        art: str = "stelle",
     ) -> Dict:
         """Erzeugt Lebenslauf + Anschreiben als PDF (ohne Versand, ohne DB)."""
         self.dialog.zeige("   📄 Passe Lebenslauf an...")
         resume = self.resume_builder.anpassen_fuer_stelle(stellen_text)
 
-        self.dialog.zeige("   📝 Erstelle Anschreiben...")
+        self.dialog.zeige(
+            "   📝 Erstelle Anschreiben (KI schreibt, dauert ca. 1 Minute)..."
+            if self.cover_letter.client
+            else "   📝 Erstelle Anschreiben..."
+        )
         cover = self.cover_letter.generate(
             stellen_text,
             unternehmen,
             position,
             projekte=resume["projekte"],
             berufsrichtung=resume["berufsrichtung"],
+            vorlage=art,
         )
 
         ausgabe_ordner.mkdir(parents=True, exist_ok=True)
@@ -216,8 +292,10 @@ class BewerbungsAgent:
         position: str,
         empfaenger: Optional[str],
         link: Optional[str] = None,
+        art: str = "stelle",
     ) -> Optional[int]:
         """Komplette Bewerbung: Prüfen → Unterlagen → Vorschau → Bestätigung → Senden.
+        art="initiativ": eigene Anschreiben-Vorlage und eigener Mailtext.
         Ohne Empfänger: Bewerbung über ein Portal – alle Dateien kommen in einen
         Ordner zum Hochladen, gespeichert wird nach deiner Bestätigung.
         link: Adresse der Anzeige, landet für spätere Nachfragen in der DB."""
@@ -237,17 +315,24 @@ class BewerbungsAgent:
             return None
 
         # 2. Kompetenz-Check + Nachfragen (die DB lernt deine Skills dazu)
+        self.cover_letter.vorladen()  # Textmodell lädt, während du antwortest
         gap = self.gap_check.finde_luecken(stellen_text)
         self.dialog.zeige(self.gap_check.gap_report(gap))
+        alt = veraltet(self.kompetenzen, gap["teilweise"])
         if gap["unbekannt"]:
             self.kompetenz_frage.frage_nach(gap["unbekannt"], self.dialog)
+        if alt:  # „lernend“ seit über einem Monat – vielleicht kannst du es schon
+            self.kompetenz_frage.frage_veraltet(alt, self.dialog)
+        if gap["unbekannt"] or alt:
             gap = self.gap_check.finde_luecken(stellen_text)  # mit deinen Antworten
         passung = self.gap_check.passung(gap)
 
         # 3. Unterlagen erstellen
-        ordner = self.config.bewerbungen_ordner / ordnername(unternehmen)
+        ordner = bewerbungsordner(
+            self.config.bewerbungen_ordner, unternehmen, position, stellen_text
+        )
         unterlagen = self.erstelle_unterlagen(
-            stellen_text, unternehmen, position, ordner
+            stellen_text, unternehmen, position, ordner, art
         )
         # Die Anzeige verschwindet oft aus dem Netz – für Gespräch und Anruf aufheben
         (ordner / "Stellenanzeige.txt").write_text(stellen_text, encoding="utf-8")
@@ -263,17 +348,28 @@ class BewerbungsAgent:
             "unternehmen": unternehmen,
             "name": profil["name"],
         }
-        betreff = profil["email"]["betreff"].format(**platzhalter)
-        email_text = profil["email"]["text"].format(**platzhalter)
+        mail = profil["email"]
+        if art == "initiativ":
+            mail = profil.get("email_initiativ") or EMAIL_INITIATIV
+        betreff = mail["betreff"].format(**platzhalter)
+        email_text = mail["text"].format(**platzhalter)
         anlagen = sammle_anlagen(self.config)
         if portal:
             # Alles in einen Ordner – so lädt man es im Portal in einem Rutsch hoch
             anlagen = [Path(shutil.copy2(a, ordner / a.name)) for a in anlagen]
         anhaenge = [unterlagen["resume_path"], unterlagen["cover_path"], *anlagen]
 
+        warnungen = pruefe_unterlagen(
+            stellen_text, unternehmen, position, unterlagen["cover"]["text"], art
+        )
         self._zeige_vorschau(
             unterlagen, empfaenger, betreff, anhaenge, ordner, passung, kontakt
         )
+        if warnungen:
+            self.dialog.zeige(
+                "⚠️ Bitte prüfen, bevor es rausgeht:\n"
+                + "\n".join(f"   • {w}" for w in warnungen)
+            )
         while (antwort := self._bestaetigt(unterlagen, ordner, portal)) == "m":
             # Portal → doch per E-Mail: Adresse nachtragen, neue Vorschau
             neu = frage_email(
@@ -312,6 +408,7 @@ class BewerbungsAgent:
             kanal="portal" if portal else "email",
             previous_id=frueher["id"] if frueher else None,
             link=link or "",
+            art=art,
             **kontakt,
         )
         self.dialog.zeige(f"✅ Bewerbung gespeichert (ID: {bewerbung_id})")
@@ -372,7 +469,12 @@ class BewerbungsAgent:
         groesse = sum(Path(a).stat().st_size for a in anhaenge) / 1_000_000
         zeilen.append(f"📎 Anhänge ({len(anhaenge)}, {groesse:.1f} MB):")
         zeilen += [f"   • {Path(a).name}" for a in anhaenge]
-        zeilen.append("\n📝 Anschreiben (Auszug Projekte):")
+        kopf = next(
+            (z.strip() for z in unterlagen["cover"]["text"].splitlines() if z.strip()),
+            "",
+        )
+        zeilen.append(f"\n📝 Anschreiben beginnt mit: „{kopf}“")
+        zeilen.append("📝 Anschreiben (Auszug Projekte):")
         zeilen += [
             f"   {absatz}"
             for absatz in unterlagen["cover"]["text"].split("\n\n")
@@ -419,7 +521,9 @@ def main():
             print(abgeschlossen + "\n")
 
     if len(args) == 1 and args[0] == "postfach":
-        ImapReader(config, erstelle_llm_client(config)).check_postfach()
+        ImapReader(
+            config, erstelle_llm_client(config), dialog=TerminalDialog()
+        ).check_postfach()
     elif len(args) == 1 and args[0] == "report":
         Analytics(config).print_report()
     elif len(args) == 1 and args[0] == "cooldown":
@@ -433,15 +537,29 @@ def main():
     elif len(args) == 1 and args[0] == "alle":
         print(alle_bewerbungen(config))
     elif len(args) == 1 and args[0] == "kompetenzen":
-        KompetenzenDB(config.db_path).print_uebersicht()
+        KompetenzPflege(KompetenzenDB(config.db_path), TerminalDialog()).menue()
+    elif len(args) == 1 and args[0] == "lernen":
+        Lernempfehlung(config, TerminalDialog()).pruefe()
     elif len(args) == 1 and args[0] == "stellen":
         from src.vorschlaege import Vorschlaege  # importiert selbst src.main
 
         Vorschlaege(config, TerminalDialog()).pruefe(automatisch=False)
+    elif len(args) == 1 and args[0] == "eintrag":
+        Eintraege(config, TerminalDialog()).menue()
+    elif len(args) == 1 and args[0] == "lebenslauf":
+        LebenslaufPflege(config, TerminalDialog()).menue()
+    elif len(args) == 1 and args[0] == "anlagen":
+        Anlagen(config, TerminalDialog()).menue()
+    elif len(args) == 1 and args[0] == "initiativ":
+        from src.initiativ import Initiativ
+
+        Initiativ(config, TerminalDialog()).pruefe()
+    elif len(args) == 1 and args[0] == "suche":
+        SuchPflege(config, TerminalDialog()).menue()
     elif len(args) == 1 and (Path(args[0]).is_file() or URL.fullmatch(args[0])):
         stellen_text = lies_anzeige(args[0])
         agent = BewerbungsAgent(config)
-        info = frage_stellendaten(erkenne_stelle(stellen_text, agent.client))
+        info = frage_stellendaten(agent.erkenne_stelle(stellen_text))
         if info:
             agent.bewerben(
                 stellen_text,

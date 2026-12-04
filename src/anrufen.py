@@ -66,6 +66,7 @@ class Anrufen:
             zeilen.append(f"🧩 Deine Projekte im Anschreiben: {projekte}")
         if b["link"]:
             zeilen.append(f"🔗 {b['link']}")
+        zeilen += [f"📝 {n}" for n in (b["notiz"] or "").splitlines()]
         zeilen += [
             "",
             "💬 Vorschlag: „Guten Tag, mein Name ist "
@@ -113,5 +114,5 @@ class Anrufen:
             self.db.add_rueckmeldung(b["id"], "absage")
             self.dialog.zeige("📭 Absage eingetragen.")
         elif kurz not in ("w", "wartet"):
-            self.db.setze_feld(b["id"], "notiz", antwort)
+            self.db.notiz_hinzufuegen(b["id"], antwort)
             self.dialog.zeige("📝 Notiz gespeichert.")

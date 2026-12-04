@@ -1,6 +1,6 @@
 import sqlite3
 
-from src.database import BewerbungsDB, normalisiere_firma
+from src.database import BewerbungsDB, firmen_gruppe, normalisiere_firma
 from src.erfolg import ErfolgsTracker
 from src.learning import LearningSystem
 
@@ -34,21 +34,26 @@ def test_duplikat_erkennung(tmp_path):
 
 
 def test_normalisiere_firma():
-    assert normalisiere_firma("NORDLICHT GmbH") == "nordlicht"
+    assert normalisiere_firma("Musterlogistik GmbH") == "musterlogistik"
+    # Niederlassungen bleiben für Cooldown/Duplikate eigene Firmen …
+    assert normalisiere_firma("FERCHAU GmbH Niederlassung Bielefeld") != "ferchau"
+    # … werden aber zum Bündeln zusammengefasst
+    assert firmen_gruppe("FERCHAU GmbH Niederlassung Bielefeld") == "ferchau"
+    assert firmen_gruppe("Muster AG - Standort Gütersloh") == "muster"
 
 
 def test_finde_bewerbung(tmp_path):
     db = BewerbungsDB(tmp_path / "t.db")
-    db.insert_bewerbung("NORDLICHT GmbH", position="Support")
-    db.insert_bewerbung("Sirius Systems AG", position="Dev")
+    db.insert_bewerbung("Musterlogistik GmbH", position="Support")
+    db.insert_bewerbung("Vega Systems AG", position="Dev")
 
     assert (
-        db.finde_bewerbung("jobs@nordlicht.de", "Ihre Bewerbung")["unternehmen"]
-        == "NORDLICHT GmbH"
+        db.finde_bewerbung("jobs@musterlogistik.de", "Ihre Bewerbung")["unternehmen"]
+        == "Musterlogistik GmbH"
     )
     assert (
-        db.finde_bewerbung("Sirius Systems <hr@sirius.de>")["unternehmen"]
-        == "Sirius Systems AG"
+        db.finde_bewerbung("Vega Systems <hr@vega.de>")["unternehmen"]
+        == "Vega Systems AG"
     )
     assert db.finde_bewerbung("newsletter@shop.de", "Angebot") is None
 
@@ -72,16 +77,20 @@ def test_erfolgs_tracker_bonus(tmp_path):
         "A", projekte=["backend", "linux"], berufsrichtung="itsupport"
     )
     b = db.insert_bewerbung("B", projekte=["linux"], berufsrichtung="itsupport")
-    db.insert_bewerbung("C", projekte=["app"])  # noch offen → zählt nicht
+    db.insert_bewerbung("C", projekte=["app"])  # noch offen → kein Bonus
     db.add_rueckmeldung(a, "einladung")
     db.add_rueckmeldung(b, "absage")
 
     tracker = ErfolgsTracker(db.db_path)
     assert tracker.projekt_bonus() == {"backend": 1.0, "linux": 0.75}
-    assert tracker.statistik()["berufsrichtung"]["itsupport"] == {
+    stats = tracker.statistik()
+    assert stats["berufsrichtung"]["itsupport"] == {
         "einladung": 1,
         "absage": 1,
+        "offen": 0,
+        "ohne_antwort": 0,
     }
+    assert stats["projekte"]["app"]["offen"] == 1  # offene zählen im Report
 
 
 def test_learning_keine_duplikate(tmp_path):
@@ -94,9 +103,9 @@ def test_learning_keine_duplikate(tmp_path):
 
 def test_duplikat_ignoriert_rechtsform_und_schreibweise(tmp_path):
     db = BewerbungsDB(tmp_path / "t.db")
-    db.insert_bewerbung("ABC GmbH", position="IT-Support (m/w/d)")
-    assert db.hat_doppelte_bewerbung("ABC", "it-support  (m/w/d)")
-    assert db.letzte_bewerbung_bei("abc gmbh")["unternehmen"] == "ABC GmbH"
+    db.insert_bewerbung("ANG GmbH", position="IT-Support (m/w/d)")
+    assert db.hat_doppelte_bewerbung("ANG", "it-support  (m/w/d)")
+    assert db.letzte_bewerbung_bei("ang gmbh")["unternehmen"] == "ANG GmbH"
     assert db.letzte_bewerbung_bei("Andere AG") is None
 
 
@@ -137,3 +146,67 @@ def test_verbindungen_werden_geschlossen(tmp_path):
     for i in range(200):
         db.bekannt("ba", str(i))
     assert len(os.listdir("/proc/self/fd")) <= vorher + 2
+
+
+def test_statistik_nach_art_und_suchbegriff(tmp_path):
+    from src.stellen import StellenDB
+    from tests.test_stellen import fund
+
+    db = BewerbungsDB(tmp_path / "t.db")
+    a = db.insert_bewerbung("A", art="initiativ")
+    b = db.insert_bewerbung("B")
+    db.add_rueckmeldung(a, "einladung")
+    db.add_rueckmeldung(b, "absage")
+    stellen = StellenDB(db.db_path)
+    f = fund("1", firma="B")
+    f.suchbegriff = "Linux Administrator"
+    stelle_id = stellen.speichere(f, "vorgeschlagen", "")
+    stellen.setze_status(stelle_id, "beworben", b)
+
+    stats = ErfolgsTracker(db.db_path).statistik()
+    leer = {"einladung": 0, "absage": 0, "offen": 0, "ohne_antwort": 0}
+    assert stats["art"] == {
+        "initiativ": {**leer, "einladung": 1},
+        "auf Stellenanzeige": {**leer, "absage": 1},
+    }
+    assert stats["suchbegriff"] == {"Linux Administrator": {**leer, "absage": 1}}
+
+
+def test_art_wird_fuer_alte_eintraege_nachgeruestet(tmp_path):
+    db_path = tmp_path / "alt.db"
+    BewerbungsDB(db_path)
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("ALTER TABLE bewerbungen DROP COLUMN art")
+        for firma, position in [("A", "Initiativbewerbung IT"), ("B", "Admin")]:
+            conn.execute(
+                "INSERT INTO bewerbungen (datum_gesendet, unternehmen, position) "
+                "VALUES ('2026-01-01', ?, ?)",
+                (firma, position),
+            )
+    db = BewerbungsDB(db_path)
+    arten = {b["unternehmen"]: b["art"] for b in db.get_all_bewerbungen()}
+    assert arten == {"A": "initiativ", "B": "stelle"}
+
+
+def test_statistik_zaehlt_offene_und_erkennt_alte_richtung(tmp_path):
+    from src.analytics import ergebnis_zeile
+
+    db = BewerbungsDB(tmp_path / "t.db")
+    db.insert_bewerbung("A", position="Softwareentwickler (m/w/d)")  # ohne Richtung
+    b = db.insert_bewerbung("B", berufsrichtung="softwareentwicklung")
+    db.add_rueckmeldung(b, "absage")
+    zurueck = db.insert_bewerbung("C", berufsrichtung="softwareentwicklung")
+    db.update_status(zurueck, "zurueckgezogen")
+
+    werte = ErfolgsTracker(db.db_path).statistik()["berufsrichtung"]
+    assert werte == {
+        "softwareentwicklung": {
+            "einladung": 0,
+            "absage": 1,
+            "offen": 1,
+            "ohne_antwort": 0,
+        }
+    }
+    assert ergebnis_zeile(werte["softwareentwicklung"]) == (
+        "0 Einladung(en), 1 Absage(n), 1 offen – 0 von 2 (0 %)"
+    )

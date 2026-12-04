@@ -71,6 +71,16 @@ def test_projekte_bevorzugen_frueheren_erfolg(config):
     assert ids[0] == "app"
 
 
+def test_projekt_bonus_nur_aus_derselben_berufsrichtung(config):
+    db = BewerbungsDB(config.db_path)
+    bid = db.insert_bewerbung("Firma", projekte=["app"], berufsrichtung="itsupport")
+    db.add_rueckmeldung(bid, "einladung")
+    tracker = ResumeBuilder(config).erfolg
+    assert tracker.projekt_bonus("itsupport") == {"app": 1.0}
+    assert tracker.projekt_bonus("softwareentwicklung") == {}
+    assert tracker.projekt_bonus() == {"app": 1.0}  # ohne Richtung: alle
+
+
 def test_anschreiben_ohne_ki_nutzt_fallback(config):
     projekte = ResumeBuilder(config).waehle_projekte("Java Spring")
     text = CoverLetterGenerator(config, None).generate(
@@ -174,3 +184,23 @@ def test_foto_wird_als_baseline_jpeg_eingebettet(tmp_path):
 def test_foto_fehlt_html_bleibt_unveraendert(tmp_path):
     html = '<img src="gibtsnicht.jpg">'
     assert bilder_fuer_pdf(html, tmp_path) == html
+
+
+def test_eigene_vorlage_fuer_initiativbewerbung(config):
+    import json
+
+    gen = CoverLetterGenerator(config, None)
+    # ohne Eintrag „initiativ“: normale Vorlage
+    normal = gen.generate("Text", "Firma GmbH", "IT-Support", vorlage="initiativ")
+    (config.data_dir / "initiativ.txt").write_text("Initiativ bei {unternehmen}")
+    profil = json.loads((config.data_dir / "profil.json").read_text())
+    profil["anschreiben_vorlage"] = {
+        "standard": profil["anschreiben_vorlage"],
+        "initiativ": "initiativ.txt",
+    }
+    (config.data_dir / "profil.json").write_text(json.dumps(profil))
+    config.lade_profil_neu()
+
+    text = gen.generate("Text", "Firma GmbH", "IT-Support", vorlage="initiativ")
+    assert text["text"] == "Initiativ bei Firma GmbH" != normal["text"]
+    assert gen.generate("Text", "Firma GmbH", "IT-Support")["text"] == normal["text"]

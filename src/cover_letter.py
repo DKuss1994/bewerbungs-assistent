@@ -12,6 +12,24 @@ class CoverLetterGenerator:
         self.client = client
         self.learning = LearningSystem(config.db_path)
 
+    def vorladen(self) -> None:
+        """Textmodell schon laden, solange noch Fragen laufen (siehe LLMClient).
+        Der feste Prompt-Kopf wird mitgeschickt: Ollama merkt sich den
+        verarbeiteten Anfang, später kommen nur noch die Projekte dazu."""
+        if self.client:
+            self.client.vorladen(self._prompt_kopf())
+
+    def _prompt_kopf(self) -> str:
+        """Fester Teil des Projekt-Prompts – steht deshalb VOR den Projekten."""
+        kopf = """Formuliere die Projektbeschreibungen unten um zu einem zusammenhängenden Absatz für ein Bewerbungsanschreiben.
+
+REGELN:
+- Ich-Form, sachlich, Deutsch, 3-4 Sätze.
+- Beginne mit: "Um meine Kenntnisse praktisch zu vertiefen, habe ich"
+- Pro Projekt ein Satz. Nenne jedes Projekt beim Namen.
+- Verwende NUR Fakten aus den Beschreibungen. Füge KEINE Fähigkeiten, Technologien oder Bewertungen hinzu."""
+        return self.learning.apply_learning_to_prompt(kopf, "anschreiben").rstrip()
+
     def _lade_vorlage(self, berufsrichtung: Optional[str]) -> str:
         """Deine Vorlage (data/anschreiben_*.txt) passend zur Berufsrichtung."""
         pfad = self.config.anschreiben_vorlage_fuer(berufsrichtung)
@@ -25,8 +43,11 @@ class CoverLetterGenerator:
         position: str,
         projekte: Optional[List[Dict]] = None,
         berufsrichtung: Optional[str] = None,
+        vorlage: Optional[str] = None,
     ) -> dict:
-        """Füllt die Vorlage; nur der Projekt-Absatz wird (optional) per KI erzeugt."""
+        """Füllt die Vorlage; nur der Projekt-Absatz wird (optional) per KI erzeugt.
+        vorlage: eigene Vorlage statt der Berufsrichtung (z.B. „initiativ“),
+        wenn es sie in profil.json gibt."""
         projekte = projekte or []
         projekte_abschnitt = self._get_projekte_text(stellen_text, projekte)
 
@@ -39,7 +60,8 @@ class CoverLetterGenerator:
         if self.config.jahre_erfahrung is not None:
             werte["jahre_erfahrung"] = self.config.jahre_erfahrung
         try:
-            full_text = self._lade_vorlage(berufsrichtung).format(**werte)
+            art = vorlage if self.config.hat_vorlage(vorlage) else berufsrichtung
+            full_text = self._lade_vorlage(art).format(**werte)
         except KeyError as e:
             raise ValueError(
                 f"❌ Anschreiben-Vorlage nutzt den Platzhalter {e}, "
@@ -70,20 +92,10 @@ class CoverLetterGenerator:
         projekt_liste = "\n".join(
             f"- {p['name']} ({p['tech']}): {p['beschreibung']}" for p in projekte
         )
-        prompt = f"""
-Formuliere die folgenden Projektbeschreibungen um zu einem zusammenhängenden Absatz für ein Bewerbungsanschreiben.
-
-PROJEKTE:
-{projekt_liste}
-
-REGELN:
-- Ich-Form, sachlich, Deutsch, 3-4 Sätze.
-- Beginne mit: "Um meine Kenntnisse praktisch zu vertiefen, habe ich"
-- Pro Projekt ein Satz. Nenne jedes Projekt beim Namen.
-- Verwende NUR Fakten aus den Beschreibungen oben. Füge KEINE Fähigkeiten, Technologien oder Bewertungen hinzu.
-- Schreibe NUR den Absatz.
-"""
-        prompt = self.learning.apply_learning_to_prompt(prompt, "anschreiben")
+        prompt = (
+            self._prompt_kopf()
+            + f"\n\nPROJEKTE:\n{projekt_liste}\n\nSchreibe NUR den Absatz."
+        )
         try:
             text = self.client.generate(prompt, temperature=0.3, timeout=300).strip()
         except LLMError as e:

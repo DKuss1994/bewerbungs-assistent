@@ -15,7 +15,7 @@ import requests
 from src.config import AppConfig
 from src.database import BewerbungsDB, normalisiere_firma, verbinde
 from src.gap_check import GapCheck
-from src.kompetenzen import KompetenzenDB
+from src.kompetenzen import KompetenzenDB, kommt_vor
 from src.kriterien import (
     Kriterien,
     huerden,
@@ -60,9 +60,13 @@ class StellenDB:
                     gefunden_am TEXT NOT NULL,
                     entschieden_am TEXT,
                     bewerbung_id INTEGER,
+                    suchbegriff TEXT,
                     UNIQUE(quelle, ref)
                 )
             """)
+            spalten = {r[1] for r in conn.execute("PRAGMA table_info(stellen)")}
+            if "suchbegriff" not in spalten:  # ältere Datenbank
+                conn.execute("ALTER TABLE stellen ADD COLUMN suchbegriff TEXT")
             conn.commit()
 
     def _alle(self, sql: str = "", parameter: tuple = ()) -> List[Dict]:
@@ -100,8 +104,8 @@ class StellenDB:
                 """
                 INSERT OR IGNORE INTO stellen (
                     quelle, ref, titel, firma, ort, km, remote, link, text,
-                    passung, punkte, gruende, status, gefunden_am
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    passung, punkte, gruende, status, gefunden_am, suchbegriff
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
                 (
                     fund.quelle,
@@ -118,6 +122,7 @@ class StellenDB:
                     gruende,
                     status,
                     datetime.now().isoformat(),
+                    fund.suchbegriff or None,
                 ),
             )
             conn.commit()
@@ -128,6 +133,26 @@ class StellenDB:
             "WHERE status = 'vorgeschlagen' ORDER BY punkte DESC, id LIMIT ?",
             (anzahl,),
         )
+
+    def hat_begriff(self, begriff: str) -> bool:
+        """Wurde mit diesem Suchbegriff schon einmal gesucht (und gefunden)?"""
+        return bool(self._alle("WHERE suchbegriff = ? LIMIT 1", (begriff,)))
+
+    def zahlen_je_begriff(self, begriffe: List[str]) -> Dict[str, Dict[str, int]]:
+        """Je Suchbegriff: gefunden / passend (nicht aussortiert) / beworben.
+        Stellen von vor der Spalte `suchbegriff` zählen über den Titel."""
+        zahlen = {b: {"gefunden": 0, "passend": 0, "beworben": 0} for b in begriffe}
+        for s in self._alle():
+            if s["suchbegriff"]:
+                treffer = [s["suchbegriff"]] if s["suchbegriff"] in zahlen else []
+            else:
+                titel = (s["titel"] or "").lower()
+                treffer = [b for b in begriffe if kommt_vor(b, titel)]
+            for b in treffer:
+                zahlen[b]["gefunden"] += 1
+                zahlen[b]["passend"] += s["status"] != "verworfen"
+                zahlen[b]["beworben"] += s["status"] == "beworben"
+        return zahlen
 
     def anzahl_vorschlaege(self) -> int:
         return len(self._alle("WHERE status = 'vorgeschlagen'"))
@@ -162,17 +187,19 @@ class StellenSuche:
     def lauf(self) -> Dict[str, int]:
         """Sucht, sortiert vor, bewertet. Rückgabe: Zahlen für die Meldung."""
         k = self.kriterien
-        tage = ERSTE_SUCHE_TAGE if self.db.ist_leer() else SUCHE_TAGE
         funde: Dict[str, Fund] = {}
         for begriff in k.suchbegriffe:
+            # neuer Suchbegriff (oder allererster Lauf): etwas weiter zurück
+            tage = SUCHE_TAGE if self.db.hat_begriff(begriff) else ERSTE_SUCHE_TAGE
             try:
                 treffer = self.ba.suche(begriff, k.plz, k.km_max_mit_remote, tage)
             except (requests.RequestException, ValueError) as e:
                 self.melde(f"⚠️ Suche nach „{begriff}“ fehlgeschlagen: {e}")
                 continue
             for fund in treffer:
-                if not self.db.bekannt(fund.quelle, fund.ref):
-                    funde.setdefault(fund.ref, fund)
+                if fund.ref not in funde and not self.db.bekannt(fund.quelle, fund.ref):
+                    fund.suchbegriff = begriff
+                    funde[fund.ref] = fund
 
         zahlen = {"neu": len(funde), "vorgeschlagen": 0, "verworfen": 0}
         zu_lesen = []
@@ -245,7 +272,7 @@ class StellenSuche:
         hinweise = quereinstieg_hinweise(text)
         if fund.quereinstieg:
             hinweise.insert(0, "laut Firma für Quereinsteiger geeignet")
-        probleme = huerden(text)
+        probleme = huerden(text) + [f"„{w}“" for w in k.gemieden(text)]
         nah = fund.km is not None and fund.km <= k.km_optimal
         wert = punkte(passung, bool(hinweise), len(probleme), nah)
         gruende = "; ".join(

@@ -39,6 +39,10 @@ class AppConfig:
                 self._profil = json.load(f)
         return self._profil
 
+    def lade_profil_neu(self) -> None:
+        """Nach Änderungen an profil.json (z.B. per Chat) neu einlesen."""
+        self._profil = None
+
     # ---------- PFADE ----------
     @property
     def data_dir(self) -> Path:
@@ -59,6 +63,11 @@ class AppConfig:
         if isinstance(vorlage, dict):
             vorlage = vorlage.get(berufsrichtung) or vorlage["standard"]
         return self.data_dir / vorlage
+
+    def hat_vorlage(self, art: Optional[str]) -> bool:
+        """Gibt es eine eigene Anschreiben-Vorlage dafür (z.B. „initiativ“)?"""
+        vorlage = self.profil["anschreiben_vorlage"]
+        return bool(art) and isinstance(vorlage, dict) and art in vorlage
 
     @property
     def jahre_erfahrung(self) -> Optional[int]:
@@ -85,3 +94,8 @@ class AppConfig:
     @property
     def db_path(self) -> Path:
         return self.base_dir / "bewerbungen.db"
+
+    @property
+    def sicherungen_ordner(self) -> Path:
+        """Tägliche Kopien der Datenbank (sicherung.sichere_datenbank)."""
+        return self.base_dir / "sicherungen"
